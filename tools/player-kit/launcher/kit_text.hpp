@@ -3,8 +3,11 @@
 //
 //   kit\game.txt   name=value a line (package.sh writes it): the game's names,
 //                  its data, how it is recompiled and started (ADOPTING.md)
+//   kit\games\<id>.txt  the same, for each game of a download with several
+//                  (game.txt's `games`): its keys go over game.txt's
 //   kit\build-flags.txt  `name = value` lines with $kit for the kit's
-//                  folder (CMake writes it): cxxflags, ldflags, libs
+//                  folder and $game for the game's name (CMake writes it):
+//                  cxxflags, ldflags, libs
 #pragma once
 
 #include <expected>
@@ -35,10 +38,16 @@ inline bool portable_plain_name(std::string_view name) {
     if (name.empty() || name == "." || name == ".." || name.back() == '.' || name.back() == ' ') return false;
     if (name.find_first_of("<>:\"/\\|?*") != std::string_view::npos) return false;
     for (const unsigned char c : name) if (c < 32) return false;
-    std::string device(name.substr(0, name.find('.')));
+    auto stem = name.substr(0, name.find('.'));
+    while (!stem.empty() && stem.back() == ' ') stem.remove_suffix(1);
+    std::string device(stem);
     for (char& c : device) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
     if (device == "con" || device == "prn" || device == "aux" || device == "nul" || device == "conin$" || device == "conout$") return false;
-    if (device.size() == 4 && (device.starts_with("com") || device.starts_with("lpt")) && device[3] >= '1' && device[3] <= '9') return false;
+    if (device.starts_with("com") || device.starts_with("lpt")) {
+        const auto suffix = std::string_view(device).substr(3);
+        if ((suffix.size() == 1 && suffix.front() >= '1' && suffix.front() <= '9') ||
+            suffix == "\xC2\xB9" || suffix == "\xC2\xB2" || suffix == "\xC2\xB3") return false;
+    }
     return true;
 }
 
@@ -66,22 +75,62 @@ inline std::map<std::string, std::string, std::less<>> parse_settings(std::strin
     return out;
 }
 
+// Puts `kit` for every `$kit` and `game` for every `$game` in one pass (what
+// is put in is never looked at again).
+inline std::string put_kit_names(std::string_view text, std::string_view kit, std::string_view game) {
+    std::string out;
+    for (std::size_t at = 0; at < text.size();) {
+        if (text.substr(at).starts_with("$kit")) {
+            out += kit;
+            at += 4;
+        } else if (text.substr(at).starts_with("$game")) {
+            out += game;
+            at += 5;
+        } else {
+            out += text[at++];
+        }
+    }
+    return out;
+}
+
 // Splits a command-line fragment at spaces (the kit's flags have no quoted
-// parts) and puts `kit` for every `$kit`.
-inline std::vector<std::string> split_flags(std::string_view flags, std::string_view kit) {
+// parts) and puts `kit` for every `$kit` and `game` for every `$game`.
+inline std::vector<std::string> split_flags(std::string_view flags, std::string_view kit, std::string_view game = "$game") {
     std::vector<std::string> out;
     std::size_t at = 0;
     while (at < flags.size()) {
         while (at < flags.size() && (flags[at] == ' ' || flags[at] == '\t' || flags[at] == '\r' || flags[at] == '\n')) ++at;
         std::size_t end = at;
         while (end < flags.size() && flags[end] != ' ' && flags[end] != '\t' && flags[end] != '\r' && flags[end] != '\n') ++end;
-        if (end > at) {
-            std::string word(flags.substr(at, end - at));
-            for (std::size_t p = word.find("$kit"); p != std::string::npos; p = word.find("$kit", p + kit.size()))
-                word.replace(p, 4, kit);
-            out.push_back(std::move(word));
-        }
+        if (end > at) out.push_back(put_kit_names(flags.substr(at, end - at), kit, game));
         at = end;
+    }
+    return out;
+}
+
+// A list of names ("wiisports; wiiplay, wiisportsresort"): `;`, `,`, spaces
+// or tabs between them, empty ones skipped, case kept.
+inline std::vector<std::string> split_names(std::string_view text) {
+    std::vector<std::string> out;
+    std::string word;
+    for (const char c : text) {
+        if (c == ';' || c == ',' || c == ' ' || c == '\t') {
+            if (!word.empty()) out.push_back(std::move(word));
+            word.clear();
+        } else {
+            word += c;
+        }
+    }
+    if (!word.empty()) out.push_back(std::move(word));
+    return out;
+}
+
+// "a", "a or b", "a, b or c" (`last` instead of "or" if given).
+inline std::string list_words(const std::vector<std::string>& words, std::string_view last = "or") {
+    std::string out;
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        if (i) out += i + 1 == words.size() ? " " + std::string(last) + " " : ", ";
+        out += words[i];
     }
     return out;
 }

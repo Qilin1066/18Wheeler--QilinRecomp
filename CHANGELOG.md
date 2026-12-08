@@ -61,3 +61,7 @@
 - PowerVR with MSAA: sorted translucency keeps each sample's depth-tested coverage and blends against each opaque sample, so ribbons and smoke have no seams along their triangle edges; GPUs without post-depth coverage keep the triangle sorter (Toy Commander 67553c5; shaders rebuilt).
 - File store: a path through a file (ENOTDIR on Linux and macOS) is a missing file, not an unreadable one (Toy Commander c845bf7).
 - Add a stick dead zone setting (F1, Controls, or stick_deadzone in [controls]): 0, the default, keeps the game's own handling; up to 50 percent of the left stick's travel reads as the centre, the rest rescaled over the whole range. Kept in step with Toy Commander and Metropolis Street Racer.
+
+### Changed
+
+- Launcher 16 (`tools/player-kit/launcher/`): the same launcher folder as every sister project, the union of their copies (it was at launcher 8): the shared file handling fixes, Toy Commander's several games per download, Wii Play's Dolphin disc images, Road Rage's image extraction, shader preparation, disc library scan and crash report, and Metropolis Street Racer's bounded file reads and safer program swaps. Each game-specific feature is a `game.txt` key, off by default; ADOPTING.md lists them.
