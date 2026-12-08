@@ -23,3 +23,5 @@ The GDI descriptor for the same disc reached the Continue screen, accepted Start
 On Windows, the game's Options menu saved Hard difficulty to a fresh 128 KiB VMU image as the five-block `18WHDATA.SYS` entry. A fresh process picked up Hard at startup. After changing the setting to Normal, the Options menu's Load command restored Hard from the same image.
 
 The Windows smoke runner reached active gameplay in all four modes. Arcade entered Key West and responded to throttle. Parking Challenge entered Factory I and reached its time limit. Score Attack started the Oval and reached 79 km/h. Versus rendered a split-screen Oval race with both trucks moving under independently scripted Maple input.
+
+A CHD produced from the European disc's GDI with `chdman` reached picture 2400 in the Arcade smoke run. CHDs converted from either the GDI or the Redump CUE identified as MK-5106450 v1.700, and both yielded the same `1ST_READ.BIN` SHA-256 as the original disc. The reader advances over four-frame-aligned track lengths and excludes the unused gap from the readable track. [MAME CD-ROM track layout](https://github.com/mamedev/mame/blob/mame0289/src/lib/util/cdrom.cpp)

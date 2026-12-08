@@ -1190,6 +1190,7 @@ struct SyntheticDisc {
     std::vector<uint8_t> area = std::vector<uint8_t>(size_t(70) * 2048, 0);
 
     uint8_t* at(uint32_t sector) { return area.data() + size_t(sector - 45000) * 2048; }
+    const uint8_t* at(uint32_t sector) const { return area.data() + size_t(sector - 45000) * 2048; }
 
     static void both32(uint8_t* p, uint32_t v) {
         for (int i = 0; i < 4; ++i) p[i] = p[7 - i] = static_cast<uint8_t>(v >> (8 * i));
@@ -1293,6 +1294,54 @@ void check_disc_contents(const GdRom& disc, const SyntheticDisc& s) {
     CHECK(disc.read_file((*files)[2]) == s.readme);
 }
 
+// Minimal uncompressed CHDv5 with CHGD metadata. Its first two tracks
+// require alignment, and track 2 has a gap counted in its FRAMES field.
+void write_gd_chd(const std::filesystem::path& path, const SyntheticDisc& disc) {
+    constexpr size_t unit = 2448, hunk = 4 * unit, header = 124, units = 96;
+    std::vector<uint8_t> image(hunk + units * unit);
+    const auto big_endian = [&](size_t offset, size_t bytes, uint64_t value) {
+        while (bytes != 0) {
+            image[offset + --bytes] = static_cast<uint8_t>(value);
+            value >>= 8;
+        }
+    };
+    std::memcpy(image.data(), "MComprHD", 8);
+    big_endian(8, 4, header);
+    big_endian(12, 4, 5);
+    big_endian(32, 8, units * unit);
+    big_endian(40, 8, header);
+    const size_t metadata = header + units;
+    big_endian(48, 8, metadata);
+    big_endian(56, 4, hunk);
+    big_endian(60, 4, unit);
+    for (size_t index = 0; index < units / 4; ++index)
+        big_endian(header + index * 4, 4, index + 1);
+
+    constexpr unsigned frames[]{5, 14, 40, 10, 20};
+    size_t at = metadata, frame = 0;
+    for (size_t track = 0; track < std::size(frames); ++track) {
+        const unsigned count = frames[track];
+        const unsigned pad = track == 1 ? 8 : 0;
+        const bool audio = track == 1 || track == 3;
+        const auto text = std::format("TRACK:{} TYPE:{} SUBTYPE:NONE FRAMES:{} PAD:{} PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0",
+                                      track + 1, audio ? "AUDIO" : "MODE1_RAW", count, pad);
+        const size_t next = at + 16 + text.size() + 1;
+        std::memcpy(image.data() + at, "CHGD", 4);
+        big_endian(at + 4, 4, text.size() + 1);
+        big_endian(at + 8, 8, track + 1 < std::size(frames) ? next : 0);
+        std::memcpy(image.data() + at + 16, text.c_str(), text.size() + 1);
+        at = next;
+        if (!audio) {
+            const uint32_t lba = track == 0 ? 0 : track == 2 ? 45000 : 45050;
+            const auto raw = raw_track(lba == 0 ? nullptr : disc.at(lba), lba, count);
+            for (size_t sector = 0; sector < count; ++sector)
+                std::memcpy(image.data() + hunk + (frame + sector) * unit, raw.data() + sector * 2352, 2352);
+        }
+        frame += (count + 3) & ~3u;
+    }
+    write_file(path, image);
+}
+
 void test_gdrom() {
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / "qilin_wheeler_tests";
@@ -1349,6 +1398,21 @@ void test_gdrom() {
             check_disc_contents(*disc, s);
         }
         else std::println(stderr, "  {}", disc.error());
+    }
+
+    // ---- the same layout in a CHD ----
+    write_gd_chd(dir / "disc.chd", s);
+    {
+        const auto disc = GdRom::open(dir / "disc.chd");
+        CHECK(disc.has_value());
+        if (disc && disc->tracks.size() == 5) {
+            CHECK(disc->tracks[1].start == 5 && disc->tracks[1].end() == 11 && disc->tracks[1].chd_frame == 8);
+            CHECK(disc->tracks[2].chd_frame == 24 && disc->tracks[4].chd_frame == 76);
+            CHECK(disc->read_audio(10, 1).has_value());
+            CHECK(!disc->read_audio(11, 1).has_value());
+            check_disc_contents(*disc, s);
+        } else if (!disc) std::println(stderr, "  {}", disc.error());
+        else CHECK(disc->tracks.size() == 5);
     }
 
     // ---- images that must be refused ----

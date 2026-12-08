@@ -44,3 +44,7 @@
 28. Preserve large WAV offsets and stop before the RIFF size field overflows.
 29. Close the WAV after the last complete block on normal exit.
 30. Run Arcade, Parking, Score Attack, and Versus with isolated saves, fixed limits, capture checks, and optional audio verification.
+
+### Disc compatibility
+
+- Fix GD-ROM CHD track offsets for images with inter-track gaps and four-frame alignment.

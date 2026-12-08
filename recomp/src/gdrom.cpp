@@ -199,6 +199,7 @@ struct GdChd {
     std::FILE* stdio = nullptr;
     chd_file* chd = nullptr;
     uint32_t hunk_bytes = 0, unit_bytes = 0, hunks = 0, frames_per_hunk = 0;
+    uint64_t frames = 0;
     std::vector<uint8_t> hunk;
     uint32_t hunk_no = UINT32_MAX;
 
@@ -226,6 +227,7 @@ struct GdChd {
         if (unit_bytes != kRawSector + 96 || hunk_bytes == 0 || hunk_bytes % unit_bytes)
             return fail(name + ": not a CD or GD-ROM image (its units are " + std::to_string(unit_bytes) + " bytes, not 2448)");
         frames_per_hunk = hunk_bytes / unit_bytes;
+        frames = h->logicalbytes / unit_bytes;
         hunk.resize(hunk_bytes);
         return {};
     }
@@ -233,7 +235,7 @@ struct GdChd {
     // Frame `frame`'s first `bytes` bytes into `out`.
     std::expected<void, std::string> read_frame(uint64_t frame, uint8_t* out, uint32_t bytes) {
         const uint64_t h = frame / frames_per_hunk;
-        if (h >= hunks) return fail("frame " + std::to_string(frame) + " lies beyond the CHD's end");
+        if (frame >= frames || h >= hunks) return fail("frame " + std::to_string(frame) + " lies beyond the CHD's end");
         if (h != hunk_no) {
             hunk_no = UINT32_MAX;
             if (const chd_error e = chd_read(chd, static_cast<uint32_t>(h), hunk.data()); e != CHDERR_NONE)
@@ -263,9 +265,9 @@ std::optional<uint32_t> header_address(const uint8_t* raw) {
     return msf - 150;
 }
 
-// A GD-ROM's .chd: its track list (GDROM_TRACK_METADATA_TAG, one entry a
-// track: its type, frames, padding and pregap), each track's frames padded
-// to a multiple of 4 in the file. Each raw data track is then placed where
+// CHGD's FRAMES includes PAD, the unused sectors between tracks. The file
+// also rounds each track up to a multiple of four frames independently.
+// Each raw data track is then placed where
 // its sectors' headers say it is (the first readable header in its first
 // 1,000 sectors, after any blank pregap).
 std::expected<GdRom, std::string> open_chd(const std::filesystem::path& path) {
@@ -275,7 +277,7 @@ std::expected<GdRom, std::string> open_chd(const std::filesystem::path& path) {
     GdRom disc;
     disc.chd = path;
     uint64_t frame = 0;  // in the CHD
-    uint32_t next = 0;   // on the disc
+    uint64_t next = 0;   // on the disc
     for (uint32_t i = 0;; ++i) {
         char meta[512] = {};
         uint32_t length = 0;
@@ -303,17 +305,20 @@ std::expected<GdRom, std::string> open_chd(const std::filesystem::path& path) {
         else if (kind == "MODE1_RAW") t.data = true, t.sector_size = kRawSector;
         else return fail(name + ": track " + std::to_string(n) + " is " + type + ", which is not supported");
         if (frames == 0 || frames > 600000) return fail(name + ": track " + std::to_string(n) + " has " + std::to_string(frames) + " frames");
+        if (pad >= frames) return fail(name + ": track " + std::to_string(n) + "'s padding leaves no sectors");
         t.high_density = n >= 3;
         if (n == 3) next = kHighDensityStart;
         // A pregap is either in the track's frames ('V' types) or not stored.
         const bool stored = pgtype[0] == 'V';
-        if (stored && pregap >= frames) return fail(name + ": track " + std::to_string(n) + "'s pregap is longer than it");
-        t.start = next + (stored ? 0 : pregap);
-        t.sectors = frames;
+        if (stored && pregap >= frames - pad) return fail(name + ": track " + std::to_string(n) + "'s pregap is longer than it");
+        const uint64_t start = next + (stored ? 0 : pregap);
+        if (start + frames - pad > 600000) return fail(name + ": track " + std::to_string(n) + " runs past a GD-ROM's end");
+        t.start = static_cast<uint32_t>(start);
+        t.sectors = frames - pad;
         t.chd_frame = static_cast<uint32_t>(frame);
-        frame += uint64_t{frames} + pad;
-        if (frame > uint64_t{chd.hunks} * chd.frames_per_hunk) return fail(name + ": its tracks run beyond its data");
-        next = t.end() + postgap;
+        frame += (uint64_t{frames} + 3) & ~uint64_t{3};
+        if (frame > chd.frames) return fail(name + ": its tracks run beyond its data");
+        next = start + frames + postgap;
         disc.tracks.push_back(t);
     }
     for (GdTrack& t : disc.tracks) {
