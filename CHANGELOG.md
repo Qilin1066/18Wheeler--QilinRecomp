@@ -57,3 +57,5 @@
 ### Shared runtime fixes from Toy Commander and Metropolis Street Racer
 
 - SH-4 FTRC: a NaN converts to 0x80000000, as the console does (Metropolis Street Racer 9611f55); the QEMU reference build keeps its own answer.
+- PowerVR, translucent lists the renderer sorts itself: no draw writes depth, so a nearer translucent surface no longer hides one sorted behind it (Metropolis Street Racer d033b7d).
+- PowerVR with MSAA: sorted translucency keeps each sample's depth-tested coverage and blends against each opaque sample, so ribbons and smoke have no seams along their triangle edges; GPUs without post-depth coverage keep the triangle sorter (Toy Commander 67553c5; shaders rebuilt).
