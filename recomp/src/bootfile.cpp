@@ -18,7 +18,10 @@ constexpr uint32_t kRetailEntries[] = {
     0x8C020000u, 0x8C06F000u, 0x8C1361A0u, 0x8C1361A2u, 0x8C137290u, 0x8C137292u,
     0x8C14DF68u, 0x8C14E210u,
 };
-constexpr uint32_t kRetailDynamicFp[] = {0x8C13E0E0u};
+// The clipping loop calls these vertex helpers while toggling transfer size.
+constexpr uint32_t kRetailDynamicFp[] = {
+    0x8C13E0E0u, 0x8C13E110u, 0x8C13E14Cu, 0x8C13E16Cu, 0x8C13E180u, 0x8C13E18Cu, 0x8C13E1CCu,
+};
 // The unsigned byte switch at 0x8C1946AC and the common epilogue belong to the same function.
 constexpr FunctionRange kRetailRanges[] = {{0x8C1941E0u, 0x8C19484Au}};
 // Rendering commands, their six-entry vertex emitters, and race object callbacks.
