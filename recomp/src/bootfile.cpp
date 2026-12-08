@@ -28,7 +28,7 @@ constexpr FunctionRange kRetailRanges[] = {{0x8C1941E0u, 0x8C19484Au}};
 constexpr CodeTableRange kRetailCallbacks[] = {
     {0x8C13F360u, 64}, {0x8C140D74u, 6}, {0x8C1410F8u, 6}, {0x8C141534u, 6}, {0x8C141934u, 6},
     {0x8C141CD8u, 6}, {0x8C1420BCu, 6}, {0x8C1424B4u, 6}, {0x8C1427F4u, 6},
-    {0x8C1EB410u, 6}, {0x8C1F4B60u, 170}, {0x8C1F7924u, 5},
+    {0x8C1EB410u, 6}, {0x8C1F2454u, 8, 8}, {0x8C1F4B60u, 170}, {0x8C1F4F54u, 56}, {0x8C1F7924u, 5},
 };
 // Hand-written branch tables whose index is scaled in a preceding delay slot.
 constexpr CodeTableRange kRetailBranches[] = {

@@ -16,6 +16,7 @@
 #include "sound.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -53,12 +54,20 @@ uint32_t reg(uint32_t off) {
     return v & 0xFFFFu;
 }
 
-// 3 dB steps: 10^(-3 n / 20).
-float attenuation(unsigned steps) { return static_cast<float>(std::pow(10.0, -3.0 * steps / 20.0)); }
-float send_level(unsigned level) { return level == 0 ? 0.0f : attenuation(15 - level); }
+// Channel levels use 0.375 dB steps. Send levels and pan use eight of those
+// steps per register unit, so the mixer can share one gain table.
+const auto kLevelGain = [] {
+    std::array<float, 256> gain{};
+    for (unsigned level = 0; level < gain.size(); ++level)
+        gain[level] = static_cast<float>(std::pow(10.0, -0.375 * level / 20.0));
+    return gain;
+}();
+
+float send_level(unsigned level) { return level == 0 ? 0.0f : kLevelGain[(15 - level) * 8]; }
 // The two sides' gains for a pan value.
 void pan(unsigned p, float& left, float& right) {
-    const float a = (p & 15u) == 15u ? 0.0f : attenuation(p & 15u);
+    const unsigned steps = p & 15u;
+    const float a = steps == 15u ? 0.0f : kLevelGain[steps * 8];
     left = right = 1.0f;
     (p & 0x10u ? right : left) = a;
 }
@@ -222,8 +231,7 @@ void render(uint64_t samples) {
         if (oct >= 8) oct -= 16;
         float l, r;
         pan(levels & 0x1Fu, l, r);
-        const float g = send_level((levels >> 8) & 15u) *
-                        static_cast<float>(std::pow(10.0, -0.375 * double((reg(base + 0x28) >> 8) & 0xFFu) / 20.0));
+        const float g = send_level((levels >> 8) & 15u) * kLevelGain[(reg(base + 0x28) >> 8) & 0xFFu];
         live[count++] = {&c, base, std::ldexp(1.0 + double(pitch & 0x3FFu) / 1024.0, oct), l * g, r * g};
     }
     float cd_l[2], cd_r[2];

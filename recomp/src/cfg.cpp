@@ -988,7 +988,7 @@ void Cfg::run() {
         for (const uint32_t entry : build_->extra_entries) add_start(entry, Origin::Entry);
         for (const auto& table : build_->callback_tables)
             for (uint32_t i = 0; i < table.count; ++i)
-                add_start(guest_code_address(boot_.u32(table.address + i * 4)), Origin::Entry);
+                add_start(guest_code_address(boot_.u32(table.address + i * table.stride)), Origin::Entry);
     }
     const auto seed = [&] { return seed_literals() || seed_data_pointers() || seed_gaps() || seed_stubs(); };
     for (;;) {

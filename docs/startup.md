@@ -13,3 +13,7 @@ The game uploads its first ARM sound driver from offset `0x1AD9C4` of `1ST_READ.
 Katana starts and resumes tasks with its context save routine at `0x8C195144` and restore routine at `0x8C1950D0`. The lifter records the save sites, and the runtime resolves physical-address aliases when deciding which task or frame to resume.
 
 The Windows Vulkan build renders the Sega and CRI logos, the 3D truck-selection screen, and the opening Key West race. Scripted throttle input accelerated the truck to 51 km/h in the first race. The renderer dispatches through address tables and executable SH-4 branch slots. Its hand-written submission functions install local return addresses so a final jump can return through their own epilogues.
+
+A 140-second Windows run from the Redump CUE reached the Key West time limit and displayed the Continue countdown. The race exercised two more object callback tables, including a table that interleaves callbacks with data pointers. The captured 44.1 kHz stereo mix contained game audio and clipped during loud sections of the race. The game also opened a formatted 128 KiB VMU image in the test profile. Save persistence still needs a run that writes a game entry.
+
+The GDI descriptor for the same disc reached the Continue screen, accepted Start, and loaded a fresh Key West attempt. Scripted throttle moved the truck after the restart.

@@ -65,6 +65,7 @@ struct FunctionRange {
 struct CodeTableRange {
     uint32_t address;
     uint32_t count;
+    uint32_t stride = 4;  // bytes between callback pointers
 };
 
 struct JumpReturn {

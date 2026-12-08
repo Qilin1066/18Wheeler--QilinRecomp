@@ -4,7 +4,7 @@ A Dreamcast static recompilation project for **18 Wheeler: American Pro Trucker*
 
 ## Development status
 
-The European GD-ROM boots on Windows, renders truck selection, and enters the opening Key West race with scripted controller input. Full-race stability, audio output, saves and game-specific enhancements still need validation. [Runtime bring-up](docs/startup.md)
+The European GD-ROM boots on Windows, renders truck selection, and enters the opening Key West race with scripted controller input. The race timeout and Continue retry have been tested. Successful deliveries, audio fidelity, saves and game-specific enhancements still need validation. [Runtime bring-up](docs/startup.md)
 
 The shared renderer provides resolution scaling, MSAA, SMAA, FSR 1, anisotropic filtering, texture packs and CRT filters. The shared menu opens with F1, Esc or Back + Start. The port keeps the original aspect ratio and frame cadence while camera and timing hooks are being verified.
 
