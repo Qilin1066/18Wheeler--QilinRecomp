@@ -1,0 +1,1802 @@
+// The Vulkan 1.3 renderer of the tile accelerator's scenes (renderer.hpp).
+//
+// A scene is turned into one vertex buffer of triangles and a list of draws
+// on the CPU (strips expanded, culled and flat-shaded there, which keeps the
+// pipelines few: one per blend state), then drawn in one pass with dynamic
+// rendering. Depth, its write and its compare are dynamic state.
+#include "renderer.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdlib>
+#include <cstdio>
+#include <cstring>
+#include <chrono>
+#include <deque>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <unordered_map>
+#include <vector>
+
+#include "guest.hpp"
+#include "path.hpp"
+#include "qilin/host/file_store.hpp"
+#include "qilin/host/image.hpp"
+#include "shaders.inc"
+#include "texture.hpp"
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#else
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
+namespace dreamcast::renderer {
+
+using qilin::host::Buffer;
+using qilin::host::check;
+using qilin::host::Gpu;
+using qilin::host::Image;
+namespace rt = qilin::rt;
+
+namespace {
+
+constexpr VkFormat kColourFormat = VK_FORMAT_R8G8B8A8_UNORM;
+
+struct HostVertex {
+    float x, y, z;
+    float u, v;
+    float base[4], offset[4];
+};
+
+struct Push {
+    float screen[4];
+    uint32_t flags;
+    float alpha_ref;
+    uint32_t sort_word;  // sorted translucent draws: the blend factors (bits 31-29, 28-26), the draw's place (25-0)
+    float shift;    // the draw's x on screen: x times screen[3] plus this (the widened picture, Source::widen)
+    float clip[4];  // the user tile clip, scene pixels: x0, y0, x1, y1 (exclusive)
+};
+
+// The ISP/TSP instruction word and the TSP instruction word.
+constexpr uint32_t depth_mode(uint32_t isp) { return isp >> 29; }
+constexpr uint32_t cull_mode(uint32_t isp) { return (isp >> 27) & 3u; }
+constexpr bool z_write_off(uint32_t isp) { return (isp >> 26) & 1u; }
+constexpr uint32_t src_blend(uint32_t tsp) { return tsp >> 29; }
+constexpr uint32_t dst_blend(uint32_t tsp) { return (tsp >> 26) & 7u; }
+constexpr uint32_t fog_mode(uint32_t tsp) { return (tsp >> 22) & 3u; }
+constexpr bool colour_clamp(uint32_t tsp) { return (tsp >> 21) & 1u; }
+constexpr bool use_alpha(uint32_t tsp) { return (tsp >> 20) & 1u; }
+constexpr bool ignore_texture_alpha(uint32_t tsp) { return (tsp >> 19) & 1u; }
+constexpr uint32_t shading(uint32_t tsp) { return (tsp >> 6) & 3u; }
+constexpr uint32_t u_size(uint32_t tsp) { return 8u << ((tsp >> 3) & 7u); }
+constexpr uint32_t v_size(uint32_t tsp) { return 8u << (tsp & 7u); }
+// Filter, clamp and flip, then the mip-map D adjust: what a sampler is made from.
+constexpr uint32_t sampler_bits(uint32_t tsp) { return ((tsp >> 13) & 0x3Fu) | ((tsp >> 8) & 0xFu) << 6; }
+
+// The stencil's use, for the opaque modifier volumes: bit 1 says the polygon
+// seen at a pixel is one they affect (its PCW's bit 7, and in the two-volume
+// mode its two volumes); bit 0 is flipped by each face of one volume in
+// front of it (odd: inside), then moved into bit 2 (inside some volume)
+// before the next volume; where bits 1 and 2 are set, the cheap shadow
+// darkens, or the polygon's second volume is drawn.
+enum class Stencil : uint8_t { off, mark_none, mark_shadow, volume, resolve, shade };
+
+struct Draw {
+    uint32_t first = 0, count = 0;  // indices (three a triangle)
+    uint32_t pipeline = 0;          // the pipeline's key
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    uint32_t flags = 0;
+    uint32_t depth = 0;
+    bool depth_write = false;
+    Stencil stencil = Stencil::off;
+    uint32_t clip = 0;  // the user tile clip's rectangle, a byte each (tiles), when the flags use it
+    uint32_t sort_word = 0;  // pvr.frag's, for a sorted translucent draw
+    bool overlay = false;    // a 2D overlay: not widened with the scene (Source::widen), centred
+    bool same_state(const Draw& o) const {
+        return pipeline == o.pipeline && set == o.set && flags == o.flags && depth == o.depth && depth_write == o.depth_write &&
+               stencil == o.stencil && clip == o.clip && sort_word == o.sort_word && overlay == o.overlay;
+    }
+};
+
+// A pipeline's key: bit 0 blending, 1-3 and 4-6 its factors, 7 punch-through,
+// 8 no colour written (the modifier volumes).
+constexpr uint32_t pipeline_key(bool blend, uint32_t src, uint32_t dst, bool punch) {
+    return (blend ? 1u | src << 1 | dst << 4 : 0u) | (punch ? 0x80u : 0u);
+}
+constexpr uint32_t kVolumeKey = 0x100u;
+// 9: the translucent list in auto-sort mode, onto the per-pixel lists (no colour written).
+constexpr uint32_t kSortedKey = 0x200u;
+// The per-pixel lists' nodes: 16 bytes each, after a header of 16 (count, capacity, width).
+constexpr VkDeviceSize kNodeBytes = 16, kNodesHeader = 16;
+constexpr uint32_t kNoNode = 0xFFFFFFFFu;
+// A draw's flag (pvr.frag's bit 6): darken where inside a translucent modifier volume.
+constexpr uint32_t kInVolumesFlag = 0x40u;
+constexpr uint32_t kMaxVolumes = 64;  // pvr.frag's array
+// A draw's flags (pvr.frag's): bit 7 table fog; 8 and 9 drop the pixels
+// inside, or outside, the translucent modifier volumes (a two-volume
+// polygon's first and second volume); 10-11 the user tile clip (2: drawn
+// only inside it, 3: only outside); 12 vertex fog; 13 the fog table's second
+// mode; 14 the colour clamp.
+constexpr uint32_t kTableFogFlag = 0x80u, kOutsideVolumesFlag = 0x100u, kInsideVolumesFlag = 0x200u, kVertexFogFlag = 0x1000u,
+                   kTableFog2Flag = 0x2000u, kClampFlag = 0x4000u;
+constexpr uint32_t kClipShift = 10;
+// The frame's buffer for pvr.frag, in floats: a header of 8, the table fog's
+// colour (4), vertex fog's colour (4), the colour clamp's maximum (4) and
+// minimum (4), the table fog's density (1, then 3 unused) and table (128
+// words), then the translucent modifier volumes (8 each, kMaxVolumes of
+// them), then their triangles.
+constexpr size_t kFogColourAt = 8, kFogVertexColourAt = 12, kClampMaxAt = 16, kClampMinAt = 20, kFogDensityAt = 24, kFogTableAt = 28,
+                 kVolumesAt = 156, kTrianglesAt = kVolumesAt + kMaxVolumes * 8;
+
+VkBlendFactor blend_factor(uint32_t f, bool source) {
+    switch (f) {
+    case 0: return VK_BLEND_FACTOR_ZERO;
+    case 1: return VK_BLEND_FACTOR_ONE;
+    case 2: return source ? VK_BLEND_FACTOR_DST_COLOR : VK_BLEND_FACTOR_SRC_COLOR;  // the other side's colour
+    case 3: return source ? VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR : VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+    case 4: return VK_BLEND_FACTOR_SRC_ALPHA;
+    case 5: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    case 6: return VK_BLEND_FACTOR_DST_ALPHA;
+    default: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+    }
+}
+
+struct Texture {
+    Image image;
+    uint64_t generation = 0;
+    uint64_t palette_hash = 0;
+    uint32_t bytes = 0;
+    uint64_t used = 0;  // the frame it was last checked in
+    uint64_t pack = 0;  // the hash it has a texture pack's replacement for (0: none)
+    struct Set {
+        uint32_t bits;  // the sampler's
+        VkDescriptorSet set;
+        VkDescriptorPool pool;  // the one it came from, to give it back
+    };
+    std::vector<Set> sets;
+};
+
+// A texture no render has used for this many is let go (its image, memory
+// and descriptor sets): the cache holds what the game is drawing with, not
+// everything it ever drew (levels, menus and movies would otherwise add up
+// until the device's allocation count ran out). One that comes back is
+// decoded again. Looked at every kEvictEvery renders.
+constexpr uint64_t kTextureAge = 1200, kEvictEvery = 64;
+
+uint64_t hash_words(const uint32_t* w, uint32_t n, uint64_t h) {
+    for (uint32_t k = 0; k < n; ++k) h = (h ^ w[k]) * 0x100000001B3ull;
+    return h;
+}
+uint64_t hash_bytes(const uint8_t* b, size_t n, uint64_t h) {
+    for (size_t k = 0; k < n; ++k) h = (h ^ b[k]) * 0x100000001B3ull;
+    return h;
+}
+
+}  // namespace
+
+std::string pack_name(uint32_t width, uint32_t height, uint64_t hash) {
+    char name[64];
+    std::snprintf(name, sizeof name, "%ux%u_%016llx.png", width, height, static_cast<unsigned long long>(hash));
+    return name;
+}
+
+bool pack_hash(const std::string& name, uint64_t& hash) {
+    unsigned w = 0, h = 0;
+    char hex[17] = {}, rest[8] = {};
+    if (std::sscanf(name.c_str(), "%5ux%5u_%16[0-9a-fA-F]%7s", &w, &h, hex, rest) != 4 || std::strlen(hex) != 16) return false;
+    const std::string ext = rest;
+    if (ext != ".png" && ext != ".PNG") return false;
+    hash = std::strtoull(hex, nullptr, 16);
+    return true;
+}
+
+namespace {
+
+// The pipeline cache's file: this header, then the driver's data. The data
+// is given back only to the device and driver that wrote it, and only whole
+// (the driver checks its own header too, but not every driver checks it well).
+constexpr char kCacheMagic[8] = {'Q', 'D', 'C', 'P', 'C', 'A', 'C', 'H'};
+constexpr uint32_t kCacheVersion = 1;
+struct CacheHeader {
+    char magic[8];
+    uint32_t version, vendor, device, driver;
+    uint8_t uuid[VK_UUID_SIZE];
+    uint64_t bytes, hash;
+};
+static_assert(sizeof(CacheHeader) == 56);
+CacheHeader cache_header(const VkPhysicalDeviceProperties& p, const uint8_t* data, size_t size) {
+    CacheHeader h{};
+    std::memcpy(h.magic, kCacheMagic, sizeof h.magic);
+    h.version = kCacheVersion, h.vendor = p.vendorID, h.device = p.deviceID, h.driver = p.driverVersion;
+    std::memcpy(h.uuid, p.pipelineCacheUUID, VK_UUID_SIZE);
+    h.bytes = size;
+    h.hash = 0xcbf29ce484222325ull;  // FNV-1a
+    for (size_t i = 0; i < size; ++i) h.hash = (h.hash ^ data[i]) * 0x100000001b3ull;
+    return h;
+}
+
+// The calling thread below the ones that pace frames: what it does only has
+// to be done eventually (Mario Kart Double Dash's priority.cpp, its
+// background level). Best effort.
+void lower_this_thread() {
+#if defined(_WIN32)
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#else
+    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);  // (per thread on Linux)
+#endif
+}
+
+// The levels below a replacement's largest, each the average of 2x2 of the
+// one above (a side of 1 stays 1), after it in `px`.
+void mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint32_t levels) {
+    size_t from = 0;
+    for (uint32_t l = 1; l < levels; ++l) {
+        const uint32_t w = std::max(width >> (l - 1), 1u), h = std::max(height >> (l - 1), 1u);
+        const uint32_t nw = std::max(w / 2, 1u), nh = std::max(h / 2, 1u);
+        const size_t to = px.size();
+        px.resize(to + size_t{nw} * nh);
+        for (uint32_t y = 0; y < nh; ++y)
+            for (uint32_t x = 0; x < nw; ++x) {
+                uint32_t sum[4] = {};
+                for (uint32_t dy = 0; dy < 2; ++dy)
+                    for (uint32_t dx = 0; dx < 2; ++dx) {
+                        const uint32_t v = px[from + size_t{std::min(2 * y + dy, h - 1)} * w + std::min(2 * x + dx, w - 1)];
+                        for (unsigned c = 0; c < 4; ++c) sum[c] += v >> (8 * c) & 0xFFu;
+                    }
+                uint32_t v = 0;
+                for (unsigned c = 0; c < 4; ++c) v |= ((sum[c] + 2) / 4) << (8 * c);
+                px[to + size_t{y} * nw + x] = v;
+            }
+        from = to;
+    }
+}
+
+// A texture pack's replacement, ready to upload: every level, from the largest.
+struct PackImage {
+    uint32_t width = 0, height = 0, levels = 1;
+    std::vector<uint32_t> pixels;
+};
+
+// Texture packs' replacements read, decoded and given their mip levels on a
+// thread of their own: the render never waits for the disk or the PNG
+// decoder (a texture is drawn as the game has it until its replacement is
+// ready). Requests carry the packs' epoch: what was asked for before the
+// packs changed is dropped when it's taken.
+class PackLoader {
+public:
+    PackLoader() : thread_([this] { run(); }) {}
+    ~PackLoader() {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            stop_ = true;
+        }
+        work_.notify_all();
+        thread_.join();
+    }
+    PackLoader(const PackLoader&) = delete;
+    PackLoader& operator=(const PackLoader&) = delete;
+
+    // `mipmapped`: the original is, so the replacement is where its sides halve to 1x1.
+    void request(uint64_t epoch, uint64_t hash, std::filesystem::path file, bool mipmapped) {
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            queue_.push_back({epoch, hash, std::move(file), mipmapped});
+        }
+        work_.notify_one();
+    }
+    // What has been read for `epoch`, moved into `out`.
+    void take(uint64_t epoch, std::vector<std::pair<uint64_t, PackImage>>& out) {
+        std::lock_guard<std::mutex> lock(m_);
+        for (auto& [e, hash, image] : done_)
+            if (e == epoch) out.emplace_back(hash, std::move(image));
+        done_.clear();
+    }
+    // Until everything asked for has been read.
+    void wait_idle() {
+        std::unique_lock<std::mutex> lock(m_);
+        idle_.wait(lock, [&] { return queue_.empty() && !busy_; });
+    }
+
+private:
+    struct Job {
+        uint64_t epoch, hash;
+        std::filesystem::path file;
+        bool mipmapped;
+    };
+    void run() {
+        for (;;) {
+            Job job;
+            {
+                std::unique_lock<std::mutex> lock(m_);
+                work_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+                if (stop_) return;
+                job = std::move(queue_.front());
+                queue_.pop_front();
+                busy_ = true;
+            }
+            PackImage image;
+            std::string error;
+            if (!qilin::host::load_png(job.file, image.width, image.height, image.pixels, error))
+                qilin::host::die("%s", ("cannot read the texture pack's " + qilin::utf8_path(job.file) + ": " + error).c_str());
+            const bool halves = !(image.width & (image.width - 1)) && !(image.height & (image.height - 1));
+            image.levels = job.mipmapped && halves ? uint32_t(std::bit_width(std::max(image.width, image.height))) : 1u;
+            mip_chain(image.pixels, image.width, image.height, image.levels);
+            {
+                std::lock_guard<std::mutex> lock(m_);
+                done_.emplace_back(job.epoch, job.hash, std::move(image));
+                busy_ = false;
+            }
+            idle_.notify_all();
+        }
+    }
+
+    std::mutex m_;
+    std::condition_variable work_, idle_;
+    std::deque<Job> queue_;
+    std::vector<std::tuple<uint64_t, uint64_t, PackImage>> done_;
+    bool stop_ = false, busy_ = false;
+    std::thread thread_;  // last: it starts once the rest is made
+};
+
+}  // namespace
+
+float fog_density(uint32_t reg) { return float(reg >> 8 & 0xFFu) / 128.0f * std::exp2(float(static_cast<int8_t>(reg & 0xFFu))); }
+
+float table_fog(float density, const uint32_t* table, float inv_w) {
+    const float coef = density * inv_w;
+    if (!(coef >= 1.0f)) return float(table[0] >> 8 & 0xFFu);
+    int index = 127;
+    float frac = 1.0f;
+    if (coef < 256.0f) {
+        int e = 0;
+        const float steps = (std::frexp(coef, &e) * 2.0f - 1.0f) * 16.0f;
+        index = 16 * (e - 1) + int(steps), frac = steps - std::floor(steps);
+    }
+    const float hi = float(table[index] >> 8 & 0xFFu), lo = float(table[index] & 0xFFu);
+    return hi + (lo - hi) * frac;
+}
+
+struct Renderer::Impl {
+    Gpu& gpu;
+    uint32_t scale;
+    VkFormat depth_format = VK_FORMAT_D32_SFLOAT_S8_UINT;  // or D24 with S8, what the device has
+    struct Target {
+        Image colour;
+        bool ready = false;  // drawn into at least once: its contents are kept
+        float widen = 1.0f;  // drawn as Source::widen said
+    };
+    uint32_t samples = 1;  // a pixel's, for multisampling (set_msaa): 1 is none
+    std::map<uint32_t, Target> targets;  // by frame buffer address
+    Target* current = nullptr;
+    Image depth{};
+    // With multisampling (set_msaa): what each render draws into, shared by
+    // every frame buffer as the depth buffer is, cleared at the render's start
+    // and resolved into its picture at the end; its samples are never kept
+    // (every render starts its area afresh, so there's nothing to keep).
+    Image multisampled{};
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    Buffer vertex_buffer{}, index_buffer{}, staging{};
+    // The translucent modifier volumes, for the fragment shader's test
+    // (pvr.frag): a header, the volumes, their triangles.
+    Buffer volume_buffer{};
+    std::vector<float> volume_data;
+    VkDescriptorSetLayout volume_layout = VK_NULL_HANDLE;
+    VkDescriptorPool volume_pool = VK_NULL_HANDLE;
+    VkDescriptorSet volume_set = VK_NULL_HANDLE;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    std::vector<VkDescriptorPool> set_pools;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE, frag_punch = VK_NULL_HANDLE, frag_sorted = VK_NULL_HANDLE;
+    // The translucent list's per-pixel sort (auto-sort mode), where the device
+    // has fragment-shader atomics: the lists' heads (one a pixel) and nodes,
+    // the node count read back to make the lists longer when a frame wanted
+    // more, and sort.comp, which sorts and blends them into the picture.
+    bool sorting = false;
+    bool per_pixel_sort = true;  // set_per_pixel_sort: off, the triangle sort even where the device can do better
+    Buffer heads{}, nodes{}, node_count{};
+    uint32_t node_capacity = 0;
+    VkShaderModule sort_module = VK_NULL_HANDLE;
+    VkDescriptorSetLayout sort_set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout sort_layout = VK_NULL_HANDLE;
+    VkPipeline sort_pipeline = VK_NULL_HANDLE;
+    VkDescriptorPool sort_pool = VK_NULL_HANDLE;
+    VkDescriptorSet sort_set = VK_NULL_HANDLE;
+    // Bumped whenever a buffer or image the frame's set or the sort's set
+    // names is made again: a new one can come back with the old one's handle,
+    // so the sets are written again by this, not by comparing handles.
+    uint64_t remade = 1, volume_set_written = 0, sort_set_written = 0;
+    VkImageView sort_set_view = VK_NULL_HANDLE;  // the frame buffer the sort's set names (both stay alive: a switch rewrites it)
+    std::unordered_map<uint32_t, VkPipeline> pipelines;
+    // The driver's pipeline cache, kept on disk (keep_pipelines): written by
+    // `saver` a few seconds after new pipelines are made, never on the
+    // drawing thread, and at the end.
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
+    std::filesystem::path cache_file;
+    std::thread saver;
+    std::mutex save_mutex, file_mutex;
+    std::condition_variable save_wake;
+    bool save_wanted = false, save_quit = false;
+    std::unordered_map<uint32_t, VkSampler> samplers;
+    std::unordered_map<uint64_t, Texture> textures;
+    Texture white{};
+    // Texture packs (set_texture_packs): the replacements found in the load
+    // folder, by hash; what was dumped this run; images and sets a
+    // replacement took the place of, freed once the GPU's work is done.
+    std::filesystem::path pack_load, pack_dump;
+    std::unordered_map<uint64_t, std::filesystem::path> pack_files;
+    std::set<uint64_t> dumped;
+    std::vector<Texture> retired;
+    // The replacements read so far (the loader's), up to kPackCache bytes,
+    // the oldest let go first (read again if wanted again); those asked for;
+    // the packs' epoch, which a change of them moves on.
+    static constexpr size_t kPackCache = size_t{256} << 20;
+    std::unique_ptr<PackLoader> loader;
+    std::unordered_map<uint64_t, PackImage> pack_ready;
+    std::deque<uint64_t> pack_order;
+    size_t pack_bytes = 0;
+    std::set<uint64_t> pack_requested;
+    uint64_t pack_epoch = 0;
+    uint64_t frame = 0;
+    Stats stats{};
+    float anisotropy = 1.0f;  // for filtered textures (set_anisotropy)
+    bool cheap = false;    // SHADOW_SCALE's bit 8: cheap shadows; clear, the two-volume mode
+    bool opaque_volumes = false;  // this scene has opaque modifier volumes, drawn into the stencil
+    bool translucent_volumes = false;  // and translucent modifier volumes for translucent polygons
+
+    // The frame being built: its vertices, the triangles as indices into
+    // them (three each; a Gouraud strip's vertices are shared by its
+    // triangles), and the draws, each a range of the indices.
+    std::vector<HostVertex> vertices;
+    std::vector<uint32_t> indices;
+    std::vector<uint32_t> strip_at;  // add_strip's: a strip vertex's place in `vertices`, or ~0u
+    // A vertex used by one triangle only: its own index.
+    void emit(const HostVertex& h) {
+        indices.push_back(uint32_t(vertices.size()));
+        vertices.push_back(h);
+    }
+    std::vector<Draw> draws;
+    struct Upload {
+        VkImage image;
+        uint32_t width, height, levels;
+        VkDeviceSize at;
+        bool fresh;
+    };
+    std::vector<Upload> uploads;
+    // The frame's texture uploads, one after another (each Upload's `at` is
+    // a byte offset into them); a decoded texture is decoded straight here.
+    std::vector<uint32_t> upload_texels;
+    std::vector<uint8_t> raw;
+
+    Impl(Gpu& g, uint32_t s) : gpu(g), scale(s) {}
+
+    VkShaderModule module(const uint32_t* words, size_t bytes) {
+        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        ci.codeSize = bytes;
+        ci.pCode = words;
+        VkShaderModule m;
+        check(vkCreateShaderModule(gpu.device, &ci, nullptr, &m), "vkCreateShaderModule");
+        return m;
+    }
+
+    void create() {
+        VkPipelineCacheCreateInfo cci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        check(vkCreatePipelineCache(gpu.device, &cci, nullptr, &pipeline_cache), "vkCreatePipelineCache");
+        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pci.queueFamilyIndex = gpu.family;
+        check(vkCreateCommandPool(gpu.device, &pci, nullptr, &pool), "vkCreateCommandPool");
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = pool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        check(vkAllocateCommandBuffers(gpu.device, &cai, &cmd), "vkAllocateCommandBuffers");
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        check(vkCreateFence(gpu.device, &fci, nullptr, &fence), "vkCreateFence");
+
+        VkDescriptorSetLayoutBinding b{};
+        b.binding = 0;
+        b.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        b.descriptorCount = 1;
+        b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        sli.bindingCount = 1;
+        sli.pBindings = &b;
+        check(vkCreateDescriptorSetLayout(gpu.device, &sli, nullptr, &set_layout), "vkCreateDescriptorSetLayout");
+        // The frame's buffer (0), and the per-pixel lists' heads (1) and nodes (2).
+        VkDescriptorSetLayoutBinding vb[3]{};
+        for (uint32_t k = 0; k < 3; ++k) {
+            vb[k].binding = k;
+            vb[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            vb[k].descriptorCount = 1;
+            vb[k].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        }
+        sli.bindingCount = 3;
+        sli.pBindings = vb;
+        check(vkCreateDescriptorSetLayout(gpu.device, &sli, nullptr, &volume_layout), "vkCreateDescriptorSetLayout");
+        const VkDescriptorPoolSize vsize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3};
+        VkDescriptorPoolCreateInfo vpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        vpi.maxSets = 1;
+        vpi.poolSizeCount = 1;
+        vpi.pPoolSizes = &vsize;
+        check(vkCreateDescriptorPool(gpu.device, &vpi, nullptr, &volume_pool), "vkCreateDescriptorPool");
+        VkDescriptorSetAllocateInfo vai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        vai.descriptorPool = volume_pool;
+        vai.descriptorSetCount = 1;
+        vai.pSetLayouts = &volume_layout;
+        check(vkAllocateDescriptorSets(gpu.device, &vai, &volume_set), "vkAllocateDescriptorSets");
+        VkPushConstantRange range{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
+        VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        const VkDescriptorSetLayout set_layouts[2] = {set_layout, volume_layout};
+        pli.setLayoutCount = 2;
+        pli.pSetLayouts = set_layouts;
+        pli.pushConstantRangeCount = 1;
+        pli.pPushConstantRanges = &range;
+        check(vkCreatePipelineLayout(gpu.device, &pli, nullptr, &layout), "vkCreatePipelineLayout");
+
+        vert = module(kPvrVert, sizeof kPvrVert);
+        frag = module(kPvrFrag, sizeof kPvrFrag);
+        frag_punch = module(kPvrFragPunch, sizeof kPvrFragPunch);
+        create_sort();
+
+        // Depth with a stencil: one of these two every device has.
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(gpu.physical, VK_FORMAT_D32_SFLOAT_S8_UINT, &fp);
+        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) depth_format = VK_FORMAT_D24_UNORM_S8_UINT;
+
+        // What untextured polygons sample (the shader has one sampler whatever it draws).
+        white.image = Image::create(gpu, 1, 1, kColourFormat, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    }
+
+    // The per-pixel sort's parts. Without fragment-shader atomics the
+    // translucent list in auto-sort mode is sorted by triangle instead
+    // (sort_translucent). The lists' buffers start small and are bound at
+    // once (the frame's set names them whether or not a frame sorts).
+    void create_sort() {
+        sorting = gpu.fragment_atomics && !std::getenv("QILIN_SORT_BY_TRIANGLE");
+        heads = Buffer::device_local(gpu, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        nodes = Buffer::device_local(gpu, kNodesHeader + kNodeBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        node_count = Buffer::host_visible(gpu, 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        std::memset(node_count.mapped, 0, 4);
+        if (!sorting) return;
+        frag_sorted = module(kPvrFragSorted, sizeof kPvrFragSorted);
+        sort_module = module(kSortComp, sizeof kSortComp);
+        VkDescriptorSetLayoutBinding b[3]{};
+        for (uint32_t k = 0; k < 3; ++k) {
+            b[k].binding = k;
+            b[k].descriptorType = k == 0 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            b[k].descriptorCount = 1;
+            b[k].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        sli.bindingCount = 3;
+        sli.pBindings = b;
+        check(vkCreateDescriptorSetLayout(gpu.device, &sli, nullptr, &sort_set_layout), "vkCreateDescriptorSetLayout");
+        const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+        VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &sort_set_layout;
+        pli.pushConstantRangeCount = 1;
+        pli.pPushConstantRanges = &range;
+        check(vkCreatePipelineLayout(gpu.device, &pli, nullptr, &sort_layout), "vkCreatePipelineLayout");
+        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.module = sort_module;
+        ci.stage.pName = "main";
+        ci.layout = sort_layout;
+        check(vkCreateComputePipelines(gpu.device, pipeline_cache, 1, &ci, nullptr, &sort_pipeline), "vkCreateComputePipelines");
+        const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}};
+        VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dpi.maxSets = 1;
+        dpi.poolSizeCount = 2;
+        dpi.pPoolSizes = sizes;
+        check(vkCreateDescriptorPool(gpu.device, &dpi, nullptr, &sort_pool), "vkCreateDescriptorPool");
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = sort_pool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &sort_set_layout;
+        check(vkAllocateDescriptorSets(gpu.device, &ai, &sort_set), "vkAllocateDescriptorSets");
+    }
+
+    // The lists for a picture of `picture_pixels`: the heads one a pixel, the nodes
+    // as many as the last frame wanted (from its count, read back), at least
+    // one a pixel (16 bytes: 4.9 MB at 1x, 315 MB at 8x before a scene asks
+    // for more). Made again only when they must grow; a frame that wanted
+    // more than there was loses its last fragments, once.
+    void size_lists(uint32_t picture_pixels) {
+        const uint32_t wanted = *static_cast<const uint32_t*>(node_count.mapped);
+        uint32_t capacity = std::max(node_capacity, picture_pixels);
+        if (wanted > capacity) capacity = wanted + wanted / 4;
+        if (heads.size < VkDeviceSize{picture_pixels} * 4) {
+            ++remade;
+            heads.destroy(gpu);
+            heads = Buffer::device_local(gpu, VkDeviceSize{picture_pixels} * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        }
+        if (capacity != node_capacity) {
+            ++remade;
+            nodes.destroy(gpu);
+            nodes = Buffer::device_local(gpu, kNodesHeader + VkDeviceSize{capacity} * kNodeBytes,
+                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            node_capacity = capacity;
+        }
+    }
+
+    // The frame buffer's image (created, or created again larger: the display
+    // may still be showing the old one, so the device goes idle first).
+    Target& target(uint32_t key, uint32_t width, uint32_t height) {
+        Target& t = targets[key];
+        // Its height only ever grown: renders of one frame may see it a line
+        // taller or shorter (Toy Racer's last line is inside one part's clip
+        // only), and what the others drew must stay. Its width is the
+        // picture's, which changes only when the widening does.
+        const uint32_t w = width * scale, h = std::max(height * scale, t.colour.height);
+        if (!t.colour.image || t.colour.width != w || t.colour.height != h) {
+            check(vkDeviceWaitIdle(gpu.device), "vkDeviceWaitIdle");
+            if (t.colour.image && t.colour.width != w) t.ready = false;  // a new widening: nothing of the old picture is kept
+            t.colour.destroy(gpu);
+            ++remade;
+            t.colour = Image::create(gpu, w, h, kColourFormat,
+                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                         (sorting ? VkImageUsageFlags(VK_IMAGE_USAGE_STORAGE_BIT) : VkImageUsageFlags(0)));
+            t.ready = false;
+        }
+        // The shared attachments: as large as the largest frame buffer, with
+        // the samples asked for (set_msaa destroys them when that changes).
+        // Nothing outlives a render in them: transient.
+        if (!depth.image || depth.width < w || depth.height < h) {
+            wait();  // only this renderer's work uses them
+            depth.destroy(gpu);
+            depth = Image::create(gpu, std::max(w, depth.width), std::max(h, depth.height), depth_format,
+                                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT, 1, samples);
+        }
+        if (samples > 1 && (!multisampled.image || multisampled.width < w || multisampled.height < h)) {
+            wait();
+            multisampled.destroy(gpu);
+            multisampled = Image::create(gpu, std::max(w, multisampled.width), std::max(h, multisampled.height), kColourFormat,
+                                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT, 1, samples);
+        }
+        return t;
+    }
+
+    void wait() { check(vkWaitForFences(gpu.device, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences"); }
+
+    VkPipeline pipeline(uint32_t key) {
+        if (const auto it = pipelines.find(key); it != pipelines.end()) return it->second;
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vert;
+        stages[0].pName = "main";
+        stages[1] = stages[0];
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = key & 0x80u ? frag_punch : key & kSortedKey ? frag_sorted : frag;
+        const VkVertexInputBindingDescription binding{0, sizeof(HostVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+        const VkVertexInputAttributeDescription attributes[4] = {
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(HostVertex, x)},
+            {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(HostVertex, u)},
+            {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(HostVertex, base)},
+            {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(HostVertex, offset)},
+        };
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        vi.vertexBindingDescriptionCount = 1;
+        vi.pVertexBindingDescriptions = &binding;
+        vi.vertexAttributeDescriptionCount = 4;
+        vi.pVertexAttributeDescriptions = attributes;
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vp.viewportCount = 1;
+        vp.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;  // culled on the CPU, by the hardware's rule
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(samples);  // the pipelines are made again when it changes
+        VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        ds.depthTestEnable = VK_TRUE;  // write and compare are dynamic
+        VkPipelineColorBlendAttachmentState att{};
+        att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        if (key & 1u) {
+            att.blendEnable = VK_TRUE;
+            att.srcColorBlendFactor = att.srcAlphaBlendFactor = blend_factor((key >> 1) & 7u, true);
+            att.dstColorBlendFactor = att.dstAlphaBlendFactor = blend_factor((key >> 4) & 7u, false);
+            att.colorBlendOp = att.alphaBlendOp = VK_BLEND_OP_ADD;
+        }
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cb.attachmentCount = 1;
+        cb.pAttachments = &att;
+        if (key & (kVolumeKey | kSortedKey)) att.colorWriteMask = 0;
+        const VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+                                          VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
+                                          VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+                                          VK_DYNAMIC_STATE_STENCIL_REFERENCE};
+        VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dy.dynamicStateCount = uint32_t(std::size(dynamic));
+        dy.pDynamicStates = dynamic;
+        VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachmentFormats = &kColourFormat;
+        ri.depthAttachmentFormat = depth_format;
+        ri.stencilAttachmentFormat = depth_format;
+        VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        ci.pNext = &ri;
+        ci.stageCount = 2;
+        ci.pStages = stages;
+        ci.pVertexInputState = &vi;
+        ci.pInputAssemblyState = &ia;
+        ci.pViewportState = &vp;
+        ci.pRasterizationState = &rs;
+        ci.pMultisampleState = &ms;
+        ci.pDepthStencilState = &ds;
+        ci.pColorBlendState = &cb;
+        ci.pDynamicState = &dy;
+        ci.layout = layout;
+        VkPipeline p;
+        check(vkCreateGraphicsPipelines(gpu.device, pipeline_cache, 1, &ci, nullptr, &p), "vkCreateGraphicsPipelines");
+        pipelines.emplace(key, p);
+        if (!cache_file.empty()) {  // (the saver writes it a little later)
+            const std::lock_guard g(save_mutex);
+            save_wanted = true;
+            save_wake.notify_all();
+        }
+        return p;
+    }
+
+    // The pipeline cache from `file`, if this device and driver wrote it and
+    // it is whole (merged into the one in use), and the saver started.
+    size_t keep_pipelines(const std::filesystem::path& file) {
+        cache_file = file;
+        if (file.empty()) return 0;
+        std::vector<uint8_t> bytes;
+        if (std::ifstream in{file, std::ios::binary}) bytes.assign(std::istreambuf_iterator<char>(in), {});
+        size_t given = 0;
+        if (bytes.size() > sizeof(CacheHeader)) {
+            CacheHeader h;
+            std::memcpy(&h, bytes.data(), sizeof h);
+            const uint8_t* data = bytes.data() + sizeof h;
+            const size_t size = bytes.size() - sizeof h;
+            const CacheHeader want = cache_header(gpu.properties, data, size);
+            if (std::memcmp(&h, &want, sizeof h) == 0) {
+                VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+                ci.initialDataSize = size;
+                ci.pInitialData = data;
+                VkPipelineCache from = VK_NULL_HANDLE;
+                if (vkCreatePipelineCache(gpu.device, &ci, nullptr, &from) == VK_SUCCESS) {
+                    if (vkMergePipelineCaches(gpu.device, pipeline_cache, 1, &from) == VK_SUCCESS) given = size;
+                    vkDestroyPipelineCache(gpu.device, from, nullptr);
+                }
+            }
+        }
+        if (!saver.joinable()) saver = std::thread([this] { save_loop(); });
+        return given;
+    }
+    void save_loop() {
+        lower_this_thread();  // never ahead of a frame
+        std::unique_lock lock(save_mutex);
+        for (;;) {
+            save_wake.wait(lock, [&] { return save_wanted || save_quit; });
+            // A few seconds more: a new scene's pipelines come together, and are written once.
+            save_wake.wait_for(lock, std::chrono::seconds(2), [&] { return save_quit; });
+            if (save_quit) return;  // (the end writes it: destroy)
+            lock.unlock();
+            save_pipelines();
+            lock.lock();
+        }
+    }
+    // Written whole or not at all: to a file beside it, then put in its place.
+    void save_pipelines() {
+        const std::lock_guard g(file_mutex);
+        {
+            const std::lock_guard lock(save_mutex);
+            if (!save_wanted || cache_file.empty()) return;
+            // New pipelines can request a second save while this one writes.
+            save_wanted = false;
+        }
+        if (write_pipeline_cache()) return;
+        const std::lock_guard lock(save_mutex);
+        save_wanted = true;
+        save_wake.notify_one();
+    }
+
+    bool write_pipeline_cache() {
+        size_t size = 0;
+        if (vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, nullptr) != VK_SUCCESS || size == 0) return false;
+        std::string data;
+        if (size > data.max_size() - sizeof(CacheHeader)) return false;
+        data.resize(sizeof(CacheHeader) + size);
+        auto* payload = reinterpret_cast<uint8_t*>(data.data() + sizeof(CacheHeader));
+        if (vkGetPipelineCacheData(gpu.device, pipeline_cache, &size, payload) != VK_SUCCESS) return false;
+        const CacheHeader h = cache_header(gpu.properties, payload, size);
+        std::memcpy(data.data(), &h, sizeof h);
+        return qilin::host::atomic_write(cache_file, {data.data(), sizeof h + size});
+    }
+
+    VkSampler sampler(uint32_t bits) {
+        if (const auto it = samplers.find(bits); it != samplers.end()) return it->second;
+        // bits: 0-1 the filter, 2 clamp V, 3 clamp U, 4 flip V, 5 flip U, 6-9
+        // the D adjust. Clamping wins over flipping.
+        const auto mode = [&](bool clamp, bool flip) {
+            return clamp ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : flip ? VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT : VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        };
+        VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sci.magFilter = sci.minFilter = bits & 3u ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        // Mip-maps: the nearest level for point and bilinear filtering, both
+        // levels blended for trilinear (filters 2 and 3, the hardware's two
+        // passes); the D adjust (in quarters, 4 = 1) scales the level of
+        // detail, a bias of its log2. A texture without levels has one.
+        sci.mipmapMode = (bits & 3u) >= 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.maxLod = VK_LOD_CLAMP_NONE;
+        if (const uint32_t d_adjust = (bits >> 6) & 0xFu) sci.mipLodBias = std::log2(float(d_adjust) / 4.0f);
+        sci.addressModeU = mode(bits & 8u, bits & 32u);
+        sci.addressModeV = mode(bits & 4u, bits & 16u);
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        // Anisotropic filtering, an enhancement: only where the game filters
+        // (a point-sampled texture keeps its hard texels).
+        if ((bits & 3u) && anisotropy > 1.0f) sci.anisotropyEnable = VK_TRUE, sci.maxAnisotropy = anisotropy;
+        VkSampler s;
+        check(vkCreateSampler(gpu.device, &sci, nullptr, &s), "vkCreateSampler");
+        samplers.emplace(bits, s);
+        return s;
+    }
+
+    // A texture's descriptor set for a sampler: from any pool with room (an
+    // evicted texture's sets go back to theirs), the newest first, or a new pool.
+    VkDescriptorSet set_for(Texture& t, uint32_t bits) {
+        for (const Texture::Set& s : t.sets)
+            if (s.bits == bits) return s.set;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkDescriptorPool from = VK_NULL_HANDLE;
+        const auto allocate = [&](VkDescriptorPool p) {
+            VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            ai.descriptorPool = p;
+            ai.descriptorSetCount = 1;
+            ai.pSetLayouts = &set_layout;
+            if (vkAllocateDescriptorSets(gpu.device, &ai, &set) != VK_SUCCESS) return false;
+            from = p;
+            return true;
+        };
+        bool found = false;
+        for (auto p = set_pools.rbegin(); p != set_pools.rend() && !found; ++p) found = allocate(*p);
+        if (!found) {
+            const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1024};
+            VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+            pci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+            pci.maxSets = 1024;
+            pci.poolSizeCount = 1;
+            pci.pPoolSizes = &size;
+            VkDescriptorPool p;
+            check(vkCreateDescriptorPool(gpu.device, &pci, nullptr, &p), "vkCreateDescriptorPool");
+            set_pools.push_back(p);
+            if (!allocate(p)) qilin::host::die("no descriptor set from a new pool");
+        }
+        const VkDescriptorImageInfo info{sampler(bits), t.image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = set;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &info;
+        vkUpdateDescriptorSets(gpu.device, 1, &w, 0, nullptr);
+        t.sets.push_back({bits, set, from});
+        return set;
+    }
+
+    // The textures no render has used for kTextureAge renders, let go. Only
+    // after wait(): no work in flight can be using them.
+    void evict_textures() {
+        for (auto it = textures.begin(); it != textures.end();) {
+            Texture& t = it->second;
+            if (frame - t.used < kTextureAge) {
+                ++it;
+                continue;
+            }
+            for (const Texture::Set& s : t.sets) check(vkFreeDescriptorSets(gpu.device, s.pool, 1, &s.set), "vkFreeDescriptorSets");
+            t.image.destroy(gpu);
+            it = textures.erase(it);
+            ++stats.evicted;
+        }
+    }
+
+    // What texture packs' replacements took the place of: after wait().
+    void free_retired() {
+        for (Texture& t : retired) {
+            for (const Texture::Set& s : t.sets) check(vkFreeDescriptorSets(gpu.device, s.pool, 1, &s.set), "vkFreeDescriptorSets");
+            t.image.destroy(gpu);
+        }
+        retired.clear();
+    }
+
+    // An image's every level, one after another from the largest: already
+    // in upload_texels from `at` (record_upload), or copied there.
+    void record_upload(const Image& image, size_t at, bool fresh) {
+        if (image.levels > 16) throw rt::Stop{rt::Stop::Unsupported, 0, image.levels};  // the copy's regions (draw)
+        uploads.push_back({image.image, image.width, image.height, image.levels, VkDeviceSize{at} * 4, fresh});
+        ++stats.uploads;
+    }
+    void queue_upload(const Image& image, const uint32_t* rgba, bool fresh) {
+        size_t n = 0;
+        for (uint32_t l = 0; l < image.levels; ++l) n += size_t{std::max(image.width >> l, 1u)} * std::max(image.height >> l, 1u);
+        const size_t at = upload_texels.size();
+        upload_texels.resize(at + n);
+        std::memcpy(upload_texels.data() + at, rgba, n * 4);
+        record_upload(image, at, fresh);
+    }
+
+    // The texture a polygon names, decoded again if video memory or its
+    // palette changed since it last was.
+    Texture& texture_for(const Source& src, uint32_t tsp, uint32_t tcw) {
+        texture::Params p;
+        p.tcw = tcw, p.width = u_size(tsp), p.height = v_size(tsp);
+        p.stride = texture::stride_select(tcw) ? src.stride : 0;
+        p.palette_format = src.palette_format, p.palette = src.palette;
+        const uint64_t key = uint64_t{tcw} | uint64_t{tsp & 0x3Fu} << 32 | uint64_t{p.stride} << 38;
+        Texture& t = textures[key];
+        if (t.used == frame) return t;
+        t.used = frame;
+        const bool fresh = !t.image.image;
+        if (fresh) t.bytes = texture::bytes(p);
+        const uint64_t generation = src.generation(texture::address(tcw), t.bytes);
+        uint64_t palette_hash = 0;
+        if (texture::paletted(tcw)) {
+            if (!src.palette) throw rt::Stop{rt::Stop::Unsupported, 0, tcw};
+            palette_hash = hash_words(src.palette + texture::palette_base(tcw), texture::palette_count(tcw), 0xCBF29CE484222325ull ^ src.palette_format);
+        }
+        if (!fresh && generation == t.generation && palette_hash == t.palette_hash) return t;
+        t.generation = generation, t.palette_hash = palette_hash;
+        raw.resize(t.bytes);
+        src.read(texture::address(tcw), raw.data(), t.bytes);
+        const uint32_t levels = texture::levels(p);
+        size_t texels = 0;
+        for (uint32_t l = 0; l < levels; ++l) texels += size_t{std::max(p.width >> l, 1u)} * std::max(p.height >> l, 1u);
+        // Decoded where it's uploaded from (dropped again if a pack's image
+        // replaces it).
+        const size_t decoded_at = upload_texels.size();
+        upload_texels.resize(decoded_at + texels);
+        uint32_t* const decoded = upload_texels.data() + decoded_at;
+        for (uint32_t l = 0, at = 0; l < levels; ++l) {
+            texture::decode_level(p, raw.data(), l, decoded + at);
+            at += std::max(p.width >> l, 1u) * std::max(p.height >> l, 1u);
+        }
+        // A texture pack's: dumped once a run, replaced where the load folder has it.
+        uint32_t width = p.width, height = p.height, image_levels = levels;
+        const uint32_t* upload = decoded;
+        t.pack = 0;
+        if (!pack_files.empty() || !pack_dump.empty()) {  // hashed only when there's something to match or dump
+            const uint32_t shape[] = {tcw >> 21, tsp & 0x3Fu, p.stride, uint32_t(palette_hash), uint32_t(palette_hash >> 32)};
+            const uint64_t hash = hash_words(shape, 5, hash_bytes(raw.data(), raw.size(), 0xCBF29CE484222325ull));
+            if (!pack_dump.empty() && dumped.insert(hash).second) {
+                const std::filesystem::path file = pack_dump / pack_name(p.width, p.height, hash);
+                std::error_code ec;
+                std::string error;
+                if (!std::filesystem::exists(file, ec) && !qilin::host::save_png(file, p.width, p.height, decoded, error))
+                    qilin::host::die("%s", ("cannot dump a texture to " + qilin::utf8_path(file) + ": " + error).c_str());
+                ++stats.dumped;
+            }
+            if (const auto it = pack_files.find(hash); it != pack_files.end()) {
+                t.pack = hash;
+                if (const auto ready = pack_ready.find(hash); ready != pack_ready.end()) {
+                    const PackImage& image = ready->second;
+                    width = image.width, height = image.height, image_levels = image.levels, upload = image.pixels.data();
+                    ++stats.replaced;
+                } else if (pack_requested.insert(hash).second) {
+                    // Read on the loader's thread: this texture is decoded
+                    // again once it's ready (collect_pack_images).
+                    if (!loader) loader = std::make_unique<PackLoader>();
+                    loader->request(pack_epoch, hash, it->second, levels > 1);
+                }
+            }
+        }
+        // A replacement of another size (or none now, after one): a new
+        // image; the old one and its sets go once the GPU is done with them.
+        if (!fresh && (t.image.width != width || t.image.height != height || t.image.levels != image_levels)) {
+            Texture old;
+            old.image = t.image, old.sets = std::move(t.sets);
+            retired.push_back(std::move(old));
+            t.image = Image{}, t.sets.clear();
+        }
+        const bool new_image = !t.image.image;
+        if (new_image) {
+            t.image = Image::create(gpu, width, height, kColourFormat, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, image_levels);
+            if (fresh) ++stats.textures;
+        }
+        if (upload == decoded) {
+            record_upload(t.image, decoded_at, new_image);
+        } else {
+            upload_texels.resize(decoded_at);
+            queue_upload(t.image, upload, new_image);
+        }
+        return t;
+    }
+
+    // Texture packs: see Renderer::set_texture_packs.
+    void set_texture_packs(const std::filesystem::path& load, const std::filesystem::path& dump, bool again = false) {
+        if (load == pack_load && dump == pack_dump && !again) return;
+        pack_load = load, pack_dump = dump;
+        pack_files.clear(), dumped.clear();
+        ++pack_epoch;  // what the loader was asked for before is dropped
+        pack_ready.clear(), pack_order.clear(), pack_requested.clear();
+        pack_bytes = 0;
+        std::error_code ec;
+        if (!dump.empty()) {
+            std::filesystem::create_directories(dump, ec);
+            if (ec) qilin::host::die("%s", ("cannot make the texture dump folder " + qilin::utf8_path(dump) + ": " + ec.message()).c_str());
+        }
+        if (!load.empty() && std::filesystem::is_directory(load, ec)) {
+            for (auto it = std::filesystem::recursive_directory_iterator(load, ec); !ec && it != std::filesystem::recursive_directory_iterator();
+                 it.increment(ec)) {
+                uint64_t hash = 0;
+                if (!it->is_regular_file(ec) || !pack_hash(qilin::utf8_path(it->path().filename()), hash)) continue;
+                const auto [at, added] = pack_files.emplace(hash, it->path());
+                if (!added)
+                    qilin::host::die("%s", ("two texture pack files for one texture: " + qilin::utf8_path(at->second) + " and " + qilin::utf8_path(it->path())).c_str());
+            }
+            if (ec) qilin::host::die("%s", ("cannot read the texture pack folder " + qilin::utf8_path(load) + ": " + ec.message()).c_str());
+        }
+        for (auto& [k, t] : textures) t.generation = ~uint64_t{0};  // decoded (and looked up) again when next used
+        stats.pack_files = uint32_t(pack_files.size());
+    }
+
+    // The replacements read since the last render: kept, and the textures
+    // waiting for them decoded again when next drawn.
+    void collect_pack_images() {
+        if (!loader) return;
+        std::vector<std::pair<uint64_t, PackImage>> got;
+        loader->take(pack_epoch, got);
+        for (auto& [hash, image] : got) {
+            pack_bytes += image.pixels.size() * sizeof(uint32_t);
+            pack_order.push_back(hash);
+            pack_ready[hash] = std::move(image);
+            for (auto& [k, t] : textures)
+                if (t.pack == hash) t.generation = ~uint64_t{0};
+        }
+        while (pack_bytes > kPackCache && pack_order.size() > 1) {
+            const uint64_t oldest = pack_order.front();
+            pack_order.pop_front();
+            pack_bytes -= pack_ready[oldest].pixels.size() * sizeof(uint32_t);
+            pack_ready.erase(oldest);
+            pack_requested.erase(oldest);  // read again if a texture wants it again
+        }
+    }
+
+    static bool sane(const ta::Vertex& a) {
+        constexpr float kFar = 1e6f;  // pixels: far beyond any picture
+        return std::isfinite(a.z) && std::fabs(a.x) < kFar && std::fabs(a.y) < kFar && std::isfinite(a.u[0]) && std::isfinite(a.v[0]);
+    }
+    static float clean_z(float z) { return z > 0.0f && std::isfinite(z) ? z : 1e-12f; }
+
+    // A polygon affected by the modifier volumes: its PCW's bit 7 (and, in
+    // the two-volume mode, its two volumes, bit 6).
+    bool modified(const ta::Strip& s) const { return (s.pcw & 0x80u) && (cheap || s.two_volumes); }
+
+    // A strip's triangles in one of its volumes (0, or 1: the second, drawn
+    // where the modifier volumes enclose it, in the two-volume mode).
+    // A 2D overlay, kept its shape when the picture is widened: flat (every
+    // vertex at one depth), and in front of the world (the depth test off, or
+    // a depth the world never reaches: both games' HUDs and menus are at 1/w
+    // from 0.5, their worlds below 0.15), and not a fill across the whole
+    // picture (a fade, a flash: widened with the scene to cover it). A
+    // picture across the whole screen stays a 4:3 picture, never stretched.
+    static bool overlay(const Source& src, const ta::Strip& s, const ta::Vertex* v) {
+        const float z = v[0].z;
+        float x0 = v[0].x, x1 = v[0].x;
+        for (uint32_t k = 1; k < s.count; ++k) {
+            if (v[k].z != z) return false;
+            x0 = std::min(x0, v[k].x), x1 = std::max(x1, v[k].x);
+        }
+        if (depth_mode(s.isp) != 7 && !(z >= 0.5f)) return false;
+        return s.textured || x0 > 0.0f || x1 < float(src.width);
+    }
+
+    void add_strip(const Source& src, const ta::Strip& s, const ta::Vertex* v, bool background, int vol = 0) {
+        if (s.count < 3) return;
+        const uint32_t tsp = s.tsp[vol];
+        const bool translucent = s.list == ta::kTranslucent, punch = s.list == ta::kPunchThrough;
+        const bool second_volumes = !cheap && !background && modified(s);  // its second volume is drawn too
+        Draw d;
+        d.pipeline = pipeline_key(translucent, src_blend(tsp), dst_blend(tsp), punch);
+        d.flags = (s.textured ? 1u : 0u) | (s.pcw & 0x04u ? 2u : 0u) | (use_alpha(tsp) ? 4u : 0u) | (ignore_texture_alpha(tsp) ? 8u : 0u) |
+                  shading(tsp) << 4;
+        d.depth = background ? 7u : depth_mode(s.isp);
+        d.depth_write = !z_write_off(s.isp);
+        d.overlay = !background && src.widen != 1.0f && overlay(src, s, v);
+        if (opaque_volumes && !translucent) d.stencil = !background && modified(s) ? Stencil::mark_shadow : Stencil::mark_none;
+        if (vol == 1 && !translucent) {
+            // Where the first volume's surface is the one seen and inside a
+            // volume: the same triangles at the same depth, over it.
+            d.depth = 2, d.depth_write = false, d.stencil = Stencil::shade;
+        }
+        // A translucent polygon tests itself against the translucent modifier
+        // volumes, pixel by pixel (pvr.frag): darkened inside them (cheap
+        // shadows), or each volume drawn only on its own side of them.
+        if (translucent_volumes && translucent && !background && modified(s)) {
+            if (cheap) d.flags |= kInVolumesFlag;
+            else d.flags |= vol == 0 ? kOutsideVolumesFlag : kInsideVolumesFlag;
+        } else if (translucent && second_volumes && vol == 1) {
+            return;  // no translucent modifier volume: nothing is inside one
+        }
+        switch (fog_mode(tsp)) {
+        case 0: d.flags |= kTableFogFlag; break;
+        case 1: d.flags |= kVertexFogFlag; break;
+        case 3: d.flags |= kTableFog2Flag; break;
+        default: break;  // 2: no fog
+        }
+        if (colour_clamp(tsp)) d.flags |= kClampFlag;
+        // The user tile clip (PCW bits 17-16): 0 none; 1 is reserved.
+        if (const uint32_t clip = (s.pcw >> 16) & 3u; clip != 0 && !background) {
+            if (clip == 1) throw rt::Stop{rt::Stop::Unsupported, 0, s.pcw};
+            d.flags |= clip << kClipShift;
+            d.clip = uint32_t{s.clip[0]} | uint32_t{s.clip[1]} << 8 | uint32_t{s.clip[2]} << 16 | uint32_t{s.clip[3]} << 24;
+        }
+        d.set = s.textured ? set_for(texture_for(src, tsp, s.tcw[vol]), sampler_bits(tsp)) : set_for(white, 0);
+        d.first = uint32_t(indices.size());
+        const bool gouraud = s.pcw & 0x02u;
+        const uint32_t cull = s.sprite || background ? 0u : cull_mode(s.isp);
+        // Gouraud: each of the strip's vertices once (when a triangle that's
+        // kept first names it, so a dropped one's never reaches the buffer),
+        // its triangles by index. Flat: each triangle's own three, its last
+        // vertex's colour on all of them.
+        const auto host = [&](const ta::Vertex& a, const ta::Vertex& c) {
+            HostVertex h;
+            h.x = a.x, h.y = a.y, h.z = clean_z(a.z), h.u = a.u[vol], h.v = a.v[vol];
+            std::memcpy(h.base, c.base[vol], sizeof h.base), std::memcpy(h.offset, c.offset[vol], sizeof h.offset);
+            return h;
+        };
+        if (gouraud) strip_at.assign(s.count, ~0u);
+        for (uint32_t i = 0; i + 2 < s.count; ++i) {
+            const ta::Vertex* t[3] = {&v[i], &v[i + 1], &v[i + 2]};
+            // A vertex off in the infinite (or not a number) is the game's
+            // business on the console, where the hardware draws nothing of
+            // it; a GPU's rasteriser may not cope. Such triangles are dropped.
+            if (!sane(*t[0]) || !sane(*t[1]) || !sane(*t[2])) {
+                ++stats.dropped;
+                continue;
+            }
+            if (cull >= 2) {
+                // The triangle's signed area on the screen; a strip's odd triangles wind the other way.
+                float area = (t[1]->x - t[0]->x) * (t[2]->y - t[0]->y) - (t[2]->x - t[0]->x) * (t[1]->y - t[0]->y);
+                if (i & 1u) area = -area;
+                if (cull == 2 ? area < 0.0f : area > 0.0f) {
+                    ++stats.culled;
+                    continue;
+                }
+            }
+            for (uint32_t k = 0; k < 3; ++k) {
+                if (!gouraud) {
+                    emit(host(*t[k], *t[2]));
+                    continue;
+                }
+                uint32_t& at = strip_at[i + k];
+                if (at == ~0u) at = uint32_t(vertices.size()), vertices.push_back(host(*t[k], *t[k]));
+                indices.push_back(at);
+            }
+            ++stats.triangles;
+        }
+        d.count = uint32_t(indices.size()) - d.first;
+        if (d.count == 0) return;
+        if (!draws.empty() && draws.back().same_state(d) && draws.back().first + draws.back().count == d.first) draws.back().count += d.count;
+        else draws.push_back(d);
+    }
+
+    // The translucent modifier volumes, for pvr.frag: a header (the volume
+    // count, the shadow's factor, the depth scale, the picture's pixels per
+    // scene pixel), then per volume its
+    // bounds on screen and its triangles' range, then the triangles (three
+    // vec4s each: x, y, z). False if there are none.
+    bool collect_translucent_volumes(const Source& src, const ta::Scene& scene) {
+        volume_data.assign(kTrianglesAt, 0.0f);
+        std::vector<float> triangles;
+        uint32_t volumes = 0, first = 0;
+        float box[4] = {1e30f, 1e30f, -1e30f, -1e30f};
+        const auto end_volume = [&] {
+            const uint32_t count = uint32_t(triangles.size() / 12) - first;
+            if (count == 0) return;
+            if (volumes == kMaxVolumes) throw rt::Stop{rt::Stop::Unsupported, 0, volumes};
+            float* v = volume_data.data() + kVolumesAt + volumes * 8;
+            std::memcpy(v, box, sizeof box);
+            const uint32_t range[2] = {first, count};
+            std::memcpy(v + 4, range, sizeof range);
+            ++volumes, first += count;
+            box[0] = box[1] = 1e30f, box[2] = box[3] = -1e30f;
+        };
+        for (const ta::Modifier& m : scene.modifiers) {
+            if (m.list == ta::kOpaqueModifier) continue;
+            // The user tile clip, in each triangle's first corner's fourth
+            // word (pvr.frag): the mode (bits 21-20), then the rectangle in
+            // tiles (x min 6 bits, y min 4, x max 6, y max 4).
+            const uint32_t mode = (m.pcw >> 16) & 3u;
+            if (mode == 1) throw rt::Stop{rt::Stop::Unsupported, 0, m.pcw};
+            const uint32_t clip_word = mode == 0 ? 0u
+                                                 : mode << 20 | uint32_t{m.clip[0] & 0x3Fu} << 14 | uint32_t{m.clip[1] & 0xFu} << 10 |
+                                                       uint32_t{m.clip[2] & 0x3Fu} << 4 | uint32_t{m.clip[3] & 0xFu};
+            float clip_bits;
+            std::memcpy(&clip_bits, &clip_word, 4);
+            for (uint32_t t = m.first; t < m.first + m.count; ++t) {
+                const float* f = scene.modifier_triangles.data() + size_t{t} * 9;
+                for (int k = 0; k < 3; ++k) {
+                    const float x = f[3 * k], y = f[3 * k + 1];
+                    triangles.insert(triangles.end(), {x, y, clean_z(f[3 * k + 2]), k == 0 ? clip_bits : 0.0f});
+                    box[0] = std::min(box[0], x), box[1] = std::min(box[1], y), box[2] = std::max(box[2], x), box[3] = std::max(box[3], y);
+                }
+            }
+            if (m.isp & 0x60000000u) end_volume();
+        }
+        end_volume();
+        if (volumes == 0) {
+            volume_data.resize(kTrianglesAt);
+            return false;
+        }
+        const uint32_t head[2] = {volumes, 0};
+        std::memcpy(volume_data.data(), head, sizeof head);
+        volume_data[2] = float(src.shadow_scale & 0xFFu) / 256.0f;
+        volume_data.insert(volume_data.end(), triangles.begin(), triangles.end());
+        return true;
+    }
+
+    // The opaque modifier volumes into the stencil, one volume at a time
+    // (a volume ends with the polygon whose ISP word has a volume
+    // instruction, bits 30-29), then what being inside one does to the
+    // surface the volumes affect: with cheap shadows, its colour times
+    // SHADOW_SCALE's low byte, in 256ths; in the two-volume mode, its
+    // polygon's second volume drawn instead of the first.
+    void add_volumes(const Source& src, const ta::Scene& scene) {
+        Draw faces;
+        faces.pipeline = kVolumeKey;
+        faces.set = set_for(white, 0);
+        faces.depth = 4;  // greater: a face nearer than the surface (z = 1/w)
+        faces.stencil = Stencil::volume;
+        float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;  // the volume's bounds on screen
+        bool any = false, drawn_apart = false;  // drawn_apart: some of this volume's faces are already in draws
+        auto rectangle = [&](Draw d, float l, float t, float r, float b, float shade) {
+            d.first = uint32_t(indices.size()), d.count = 6;
+            const float corners[6][2] = {{l, t}, {r, t}, {l, b}, {r, t}, {r, b}, {l, b}};
+            for (const auto& c : corners) {
+                HostVertex v{};
+                v.x = c[0], v.y = c[1], v.z = 1.0f;
+                v.base[0] = v.base[1] = v.base[2] = shade, v.base[3] = 1.0f;
+                emit(v);
+            }
+            draws.push_back(d);
+        };
+        auto end_volume = [&] {
+            if (faces.count == 0 && !drawn_apart) return;
+            if (faces.count != 0) draws.push_back(faces);
+            Draw resolve = faces;
+            resolve.flags = 0, resolve.clip = 0;  // bit 0 is set only where the faces counted
+            resolve.depth = 7;  // always
+            resolve.stencil = Stencil::resolve;
+            rectangle(resolve, std::floor(x0), std::floor(y0), std::ceil(x1), std::ceil(y1), 1.0f);
+            faces.count = 0, any = true, drawn_apart = false;
+            x0 = y0 = 1e30f, x1 = y1 = -1e30f;
+        };
+        for (const ta::Modifier& m : scene.modifiers) {
+            if (m.list != ta::kOpaqueModifier) continue;
+            // The user tile clip: the faces count only inside (or outside) it,
+            // so the volume's effect is kept to that side.
+            Draw clipped = faces;
+            clipped.flags = 0, clipped.clip = 0;
+            if (const uint32_t clip = (m.pcw >> 16) & 3u; clip != 0) {
+                if (clip == 1) throw rt::Stop{rt::Stop::Unsupported, 0, m.pcw};
+                clipped.flags = clip << kClipShift;
+                clipped.clip = uint32_t{m.clip[0]} | uint32_t{m.clip[1]} << 8 | uint32_t{m.clip[2]} << 16 | uint32_t{m.clip[3]} << 24;
+            }
+            if (faces.count != 0 && !faces.same_state(clipped)) {  // a volume's parts under other clips: drawn apart
+                draws.push_back(faces);
+                faces.count = 0, drawn_apart = true;
+            }
+            faces.flags = clipped.flags, faces.clip = clipped.clip;
+            for (uint32_t t = m.first; t < m.first + m.count; ++t) {
+                if (faces.count == 0) faces.first = uint32_t(indices.size());
+                const float* f = scene.modifier_triangles.data() + size_t{t} * 9;
+                for (int k = 0; k < 3; ++k) {
+                    HostVertex h{};
+                    h.x = f[3 * k], h.y = f[3 * k + 1], h.z = clean_z(f[3 * k + 2]);
+                    x0 = std::min(x0, h.x), y0 = std::min(y0, h.y), x1 = std::max(x1, h.x), y1 = std::max(y1, h.y);
+                    emit(h);
+                }
+                faces.count += 3;
+            }
+            if (m.isp & 0x60000000u) end_volume();
+        }
+        end_volume();  // a list that ends without the instruction
+        if (!any) return;
+        if (!cheap) {
+            for (const ta::List list : {ta::kOpaque, ta::kPunchThrough})
+                for (const ta::Strip& s : scene.strips)
+                    if (s.list == list && modified(s)) add_strip(src, s, scene.vertices.data() + s.first, false, 1);
+            return;
+        }
+        Draw shade;
+        shade.pipeline = pipeline_key(true, 0, 2, false);  // zero, the colour drawn: the destination times it
+        shade.set = set_for(white, 0);
+        shade.depth = 7;
+        shade.stencil = Stencil::shade;
+        rectangle(shade, 0, 0, float(src.width), float(src.height), float(src.shadow_scale & 0xFFu) / 256.0f);
+    }
+
+    // The translucent list in auto-sort mode (ISP_FEED_CFG's bit 0 clear):
+    // the hardware sorts it by depth for each pixel, so a polygon farther
+    // away is blended first. Here its triangles are drawn from the farthest
+    // to the nearest, by their mean z (1/w: smaller is farther), the order
+    // sent kept between equals.
+    // Its working lists, kept from frame to frame (their capacity).
+    struct SortTri {
+        float depth;
+        uint32_t draw, at;
+    };
+    std::vector<SortTri> sort_tris;
+    std::vector<uint32_t> sort_indices;
+    std::vector<Draw> sort_draws;
+    void sort_translucent(size_t first_draw, size_t first_index) {
+        sort_tris.clear();
+        for (size_t d = first_draw; d < draws.size(); ++d)
+            for (uint32_t k = draws[d].first; k < draws[d].first + draws[d].count; k += 3)
+                sort_tris.push_back({vertices[indices[k]].z + vertices[indices[k + 1]].z + vertices[indices[k + 2]].z, uint32_t(d), k});
+        std::stable_sort(sort_tris.begin(), sort_tris.end(), [](const SortTri& a, const SortTri& b) { return a.depth < b.depth; });
+        sort_indices.clear();
+        sort_draws.assign(draws.begin(), draws.begin() + std::ptrdiff_t(first_draw));
+        for (const SortTri& t : sort_tris) {
+            Draw d = draws[t.draw];
+            d.first = uint32_t(first_index + sort_indices.size()), d.count = 3;
+            sort_indices.insert(sort_indices.end(), indices.begin() + t.at, indices.begin() + t.at + 3);
+            if (sort_draws.size() > first_draw && sort_draws.back().same_state(d)) sort_draws.back().count += 3;
+            else sort_draws.push_back(d);
+        }
+        std::copy(sort_indices.begin(), sort_indices.end(), indices.begin() + std::ptrdiff_t(first_index));
+        draws.swap(sort_draws);
+    }
+
+    void set_stencil(Stencil s) {
+        const VkStencilFaceFlags both = VK_STENCIL_FACE_FRONT_AND_BACK;
+        vkCmdSetStencilTestEnable(cmd, s != Stencil::off);
+        if (s == Stencil::off) return;
+        switch (s) {
+        case Stencil::mark_none:
+        case Stencil::mark_shadow:  // what the visible surface is: bit 1 set or clear, bits 0 and 2 cleared
+            vkCmdSetStencilOp(cmd, both, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS);
+            vkCmdSetStencilWriteMask(cmd, both, 7), vkCmdSetStencilCompareMask(cmd, both, 0);
+            vkCmdSetStencilReference(cmd, both, s == Stencil::mark_shadow ? 2u : 0u);
+            break;
+        case Stencil::volume:  // each face in front flips bit 0
+            vkCmdSetStencilOp(cmd, both, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_INVERT, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS);
+            vkCmdSetStencilWriteMask(cmd, both, 1), vkCmdSetStencilCompareMask(cmd, both, 0), vkCmdSetStencilReference(cmd, both, 0);
+            break;
+        case Stencil::resolve:  // where bit 0 is set: set bit 2, clear bit 0
+            vkCmdSetStencilOp(cmd, both, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_NOT_EQUAL);
+            vkCmdSetStencilWriteMask(cmd, both, 5), vkCmdSetStencilCompareMask(cmd, both, 1), vkCmdSetStencilReference(cmd, both, 4);
+            break;
+        default:  // shade: where bits 1 and 2 are set
+            vkCmdSetStencilOp(cmd, both, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL);
+            vkCmdSetStencilWriteMask(cmd, both, 0), vkCmdSetStencilCompareMask(cmd, both, 6), vkCmdSetStencilReference(cmd, both, 6);
+            break;
+        }
+    }
+
+    void memory_barrier(VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
+        VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        mb.srcStageMask = src_stage, mb.srcAccessMask = src_access, mb.dstStageMask = dst_stage, mb.dstAccessMask = dst_access;
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.memoryBarrierCount = 1;
+        di.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(cmd, &di);
+    }
+
+    // The per-pixel lists sorted and blended into the picture (sort.comp),
+    // over the render's clip (the target's pixels, x1 and y1 excluded); the
+    // picture is left in GENERAL layout, and the node count copied out for
+    // the next frame's size_lists.
+    void resolve_lists(const Image& colour, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+        qilin::host::transition(cmd, colour.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+        memory_barrier(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
+        // (Written while recording: draw waited for the last frame, the only other user of the set.)
+        if (sort_set_written != remade || sort_set_view != colour.view) {
+            const VkDescriptorImageInfo ii{VK_NULL_HANDLE, colour.view, VK_IMAGE_LAYOUT_GENERAL};
+            const VkDescriptorBufferInfo bi[2] = {{heads.buffer, 0, VK_WHOLE_SIZE}, {nodes.buffer, 0, VK_WHOLE_SIZE}};
+            VkWriteDescriptorSet w[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+            w[0].dstSet = sort_set, w[0].dstBinding = 0, w[0].descriptorCount = 1, w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            w[0].pImageInfo = &ii;
+            w[1].dstSet = sort_set, w[1].dstBinding = 1, w[1].descriptorCount = 2, w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w[1].pBufferInfo = bi;
+            vkUpdateDescriptorSets(gpu.device, 2, w, 0, nullptr);
+            sort_set_written = remade, sort_set_view = colour.view;
+        }
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sort_pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sort_layout, 0, 1, &sort_set, 0, nullptr);
+        const int32_t rect[4] = {int32_t(x0), int32_t(y0), int32_t(x1), int32_t(y1)};
+        vkCmdPushConstants(cmd, sort_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof rect, rect);
+        vkCmdDispatch(cmd, (x1 - x0 + 7) / 8, (y1 - y0 + 7) / 8, 1);
+        const VkBufferCopy count{0, 0, 4};
+        vkCmdCopyBuffer(cmd, nodes.buffer, node_count.buffer, 1, &count);
+        memory_barrier(VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+    }
+
+    void grow(Buffer& b, VkDeviceSize need, VkBufferUsageFlags usage) {
+        if (b.size >= need) return;
+        ++remade;
+        b.destroy(gpu);
+        b = Buffer::host_visible(gpu, std::max<VkDeviceSize>(need * 3 / 2, 1u << 20), usage);
+    }
+
+    // The scene is built (its vertices, draws and textures decoded) on the
+    // CPU while the previous render's work may still run on the GPU: until
+    // the wait below, nothing that work uses is written or freed (new images,
+    // samplers and descriptor sets only; target() waits itself before it
+    // replaces an attachment).
+    Picture draw(const Source& src) {
+        ++frame;
+        collect_pack_images();
+        stats.draws = stats.triangles = stats.culled = stats.uploads = stats.dropped = 0;
+        const float wide_width = float(src.width) * src.widen;  // the picture's width in the game's pixels
+        Target& t = target(src.frame_buffer, static_cast<uint32_t>(std::lround(wide_width)), src.height);
+        t.widen = src.widen;
+        current = &t;
+        const Image& colour = t.colour;
+        vertices.clear(), indices.clear(), draws.clear(), uploads.clear(), upload_texels.clear();
+        if (frame == 1) {
+            const uint32_t opaque_white = 0xFFFFFFFFu;
+            queue_upload(white.image, &opaque_white, true);
+        }
+        const ta::Scene& scene = *src.scene;
+        // The modifier volumes (SHADOW_SCALE's bit 8 says how): with cheap
+        // shadows they darken the polygons that take shadows inside them; in
+        // the two-volume mode, those polygons are drawn with their second
+        // volume inside them. The opaque list's go through the stencil, the
+        // translucent list's through the fragment shader's test.
+        bool any_opaque = false, any_translucent = false;
+        for (const ta::Modifier& m : scene.modifiers) (m.list == ta::kOpaqueModifier ? any_opaque : any_translucent) = true;
+        cheap = (src.shadow_scale & 0x100u) != 0;
+        opaque_volumes = any_opaque;
+        translucent_volumes = any_translucent && collect_translucent_volumes(src, scene);
+        if (src.background.count) add_strip(src, src.background, src.background_vertices, true);
+        size_t translucent_draws = 0, translucent_indices = 0;
+        for (const ta::List list : {ta::kOpaque, ta::kPunchThrough, ta::kTranslucent}) {
+            if (list == ta::kTranslucent) {
+                if (opaque_volumes) add_volumes(src, scene);
+                translucent_draws = draws.size(), translucent_indices = indices.size();
+            }
+            for (const ta::Strip& s : scene.strips) {
+                if (s.list != list) continue;
+                add_strip(src, s, scene.vertices.data() + s.first, false);
+                if (list == ta::kTranslucent && !cheap && modified(s)) add_strip(src, s, scene.vertices.data() + s.first, false, 1);
+            }
+        }
+        // From here on, the buffers, the per-pixel lists and the texture
+        // cache's sets are written or freed: the previous render must be done.
+        wait();
+        if (frame % kEvictEvery == 0) evict_textures();  // keeps what this scene uses (used == frame)
+        free_retired();
+        // The translucent list in auto-sort mode: sorted for each pixel where
+        // the device can (each draw onto the per-pixel lists, with its blend
+        // factors and its place in the order sent), else triangle by triangle.
+        const bool sorted = !src.presort && sorting && per_pixel_sort && draws.size() > translucent_draws;
+        if (!src.presort && !sorted) sort_translucent(translucent_draws, translucent_indices);
+        if (sorted) {
+            size_lists(colour.width * colour.height);
+            for (size_t i = translucent_draws; i < draws.size(); ++i) {
+                Draw& d = draws[i];
+                const uint32_t sf = d.pipeline & 1u ? (d.pipeline >> 1) & 7u : 1u, df = d.pipeline & 1u ? (d.pipeline >> 4) & 7u : 0u;
+                d.pipeline = kSortedKey;
+                d.sort_word = sf << 29 | df << 26 | (static_cast<uint32_t>(i - translucent_draws) & 0x03FFFFFFu);
+            }
+        }
+        stats.draws = uint32_t(draws.size());
+        stats.cached = uint32_t(textures.size());
+
+        float z_max = 0.0f;
+        for (const HostVertex& v : vertices) z_max = std::max(z_max, v.z);
+        Push push{};
+        push.screen[0] = 2.0f / wide_width, push.screen[1] = 2.0f / float(src.height);
+        push.screen[2] = z_max > 0.0f ? 1.0f / z_max : 1.0f;
+        push.alpha_ref = float(src.punch_alpha_ref & 0xFFu) / 255.0f;
+
+        grow(vertex_buffer, vertices.size() * sizeof(HostVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        if (!vertices.empty()) std::memcpy(vertex_buffer.mapped, vertices.data(), vertices.size() * sizeof(HostVertex));
+        grow(index_buffer, indices.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        if (!indices.empty()) std::memcpy(index_buffer.mapped, indices.data(), indices.size() * sizeof(uint32_t));
+        // The frame's buffer: the volumes (if any) and the table fog's registers, every frame.
+        if (!translucent_volumes) volume_data.assign(kTrianglesAt, 0.0f);
+        volume_data[3] = push.screen[2];  // the depth scale, for the volumes' z
+        volume_data[4] = float(scale);
+        volume_data[5] = src.widen;  // the volumes are the world's: widened with it
+        volume_data[kFogColourAt] = float(src.fog_colour >> 16 & 0xFFu) / 255.0f;
+        volume_data[kFogColourAt + 1] = float(src.fog_colour >> 8 & 0xFFu) / 255.0f;
+        volume_data[kFogColourAt + 2] = float(src.fog_colour & 0xFFu) / 255.0f;
+        const auto colour_at = [&](size_t at, uint32_t argb, bool with_alpha) {
+            for (int k = 0; k < 3; ++k) volume_data[at + size_t(k)] = float(argb >> (16 - 8 * k) & 0xFFu) / 255.0f;
+            volume_data[at + 3] = with_alpha ? float(argb >> 24) / 255.0f : 1.0f;
+        };
+        colour_at(kFogVertexColourAt, src.fog_vertex_colour, false);
+        colour_at(kClampMaxAt, src.clamp_max, true);
+        colour_at(kClampMinAt, src.clamp_min, true);
+        volume_data[kFogDensityAt] = fog_density(src.fog_density);
+        std::memcpy(volume_data.data() + kFogTableAt, src.fog_table, sizeof src.fog_table);
+        grow(volume_buffer, volume_data.size() * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        std::memcpy(volume_buffer.mapped, volume_data.data(), volume_data.size() * sizeof(float));
+        if (volume_set_written != remade) {
+            const VkDescriptorBufferInfo bi[3] = {{volume_buffer.buffer, 0, VK_WHOLE_SIZE}, {heads.buffer, 0, VK_WHOLE_SIZE}, {nodes.buffer, 0, VK_WHOLE_SIZE}};
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = volume_set;
+            w.descriptorCount = 3;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            w.pBufferInfo = bi;
+            vkUpdateDescriptorSets(gpu.device, 1, &w, 0, nullptr);
+            volume_set_written = remade;
+        }
+        grow(staging, upload_texels.size() * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        if (!upload_texels.empty()) std::memcpy(staging.mapped, upload_texels.data(), upload_texels.size() * 4);
+
+        check(vkResetFences(gpu.device, 1, &fence), "vkResetFences");
+        check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer");
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer");
+        for (const Upload& u : uploads) {
+            qilin::host::transition(cmd, u.image, u.fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkBufferImageCopy regions[16]{};
+            VkDeviceSize at = u.at;
+            for (uint32_t l = 0; l < u.levels; ++l) {
+                const uint32_t w = std::max(u.width >> l, 1u), h = std::max(u.height >> l, 1u);
+                regions[l].bufferOffset = at;
+                regions[l].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
+                regions[l].imageExtent = {w, h, 1};
+                at += VkDeviceSize{w} * h * 4;
+            }
+            vkCmdCopyBufferToImage(cmd, staging.buffer, u.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, u.levels, regions);
+            qilin::host::transition(cmd, u.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+        qilin::host::transition(cmd, colour.image, t.ready ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        const bool msaa = samples > 1;
+        if (msaa) qilin::host::transition(cmd, multisampled.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        qilin::host::transition(cmd, depth.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+        if (sorted) {  // empty lists: every head none, no nodes
+            vkCmdFillBuffer(cmd, heads.buffer, 0, VkDeviceSize{colour.width} * colour.height * 4, kNoNode);
+            const uint32_t header[4] = {0, node_capacity, colour.width, 0};
+            vkCmdUpdateBuffer(cmd, nodes.buffer, 0, sizeof header, header);
+            memory_barrier(VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                           VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        }
+        VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        // The render's area starts black (then the background plane): never
+        // loaded, since every pixel in it is drawn again.
+        ca.imageView = msaa ? multisampled.view : colour.view;
+        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca.storeOp = msaa ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+        ca.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+        if (msaa) {  // each pixel's samples averaged into the picture at the end
+            ca.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+            ca.resolveImageView = colour.view;
+            ca.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        }
+        VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        da.imageView = depth.view;
+        da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        da.clearValue.depthStencil = {0.0f, 0};  // the farthest: z = 1/w
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        // The clip, in the target's pixels.
+        // Widened, it's widened with the scene (its edges at the pixels that hold them).
+        const float across = src.widen * float(scale);
+        const uint32_t x0 = static_cast<uint32_t>(std::floor(float(std::min(src.clip_x0, src.width - 1)) * across)),
+                       y0 = std::min(src.clip_y0, src.height - 1) * scale;
+        const uint32_t x1 = std::min(static_cast<uint32_t>(std::ceil(float(std::min(src.clip_x1, src.width - 1) + 1) * across)), colour.width),
+                       y1 = (std::min(src.clip_y1, src.height - 1) + 1) * scale;
+        const VkRect2D clip{{int32_t(x0), int32_t(y0)}, {x1 > x0 ? x1 - x0 : 1, y1 > y0 ? y1 - y0 : 1}};
+        // The render area is the clip: only it is cleared, drawn, stored (and
+        // resolved), and the picture outside it is kept as it was: another
+        // render's part of the frame (Toy Racer's races are two), including
+        // what the per-pixel sort blended into it after its own resolve. A
+        // picture's first render makes the whole of it, black outside the clip.
+        ri.renderArea = t.ready ? clip : VkRect2D{{0, 0}, {colour.width, colour.height}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        ri.pDepthAttachment = &da;
+        ri.pStencilAttachment = &da;
+        vkCmdBeginRendering(cmd, &ri);
+        // The game's pixels map onto the image one to `scale` (the image may be larger than this render's frame).
+        const VkViewport viewport{0.0f, 0.0f, wide_width * float(scale), float(src.height * scale), 0.0f, 1.0f};
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+        vkCmdSetScissor(cmd, 0, 1, &clip);
+        if (!draws.empty()) {
+            const VkDeviceSize zero = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &vertex_buffer.buffer, &zero);
+            vkCmdBindIndexBuffer(cmd, index_buffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+        }
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &volume_set, 0, nullptr);
+        // Each piece of state is set only when it changes from the draw before (all the
+        // pipelines share the layout and make these states dynamic, so they carry over).
+        const Draw* last = nullptr;
+        for (const Draw& d : draws) {
+            if (!last || d.pipeline != last->pipeline) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline(d.pipeline));
+            if (!last || d.depth_write != last->depth_write) vkCmdSetDepthWriteEnable(cmd, d.depth_write);
+            if (!last || d.depth != last->depth)
+                vkCmdSetDepthCompareOp(cmd, static_cast<VkCompareOp>(d.depth));  // the hardware's modes are Vulkan's, in order
+            if (!last || d.stencil != last->stencil) set_stencil(d.stencil);
+            if (!last || d.set != last->set) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &d.set, 0, nullptr);
+            if (!last || d.flags != last->flags || d.sort_word != last->sort_word || d.clip != last->clip || d.overlay != last->overlay) {
+                push.flags = d.flags;
+                push.sort_word = d.sort_word;
+                // The scene widened about its middle; an overlay moved to the middle, its shape kept.
+                push.screen[3] = d.overlay ? 1.0f : src.widen;
+                push.shift = d.overlay ? (src.widen - 1.0f) * float(src.width) * 0.5f : 0.0f;
+                // The user tile clip, in scene pixels (tiles of 32), its maximum tile included.
+                push.clip[0] = float(d.clip & 0xFFu) * 32.0f, push.clip[1] = float(d.clip >> 8 & 0xFFu) * 32.0f;
+                push.clip[2] = float((d.clip >> 16 & 0xFFu) + 1) * 32.0f, push.clip[3] = float((d.clip >> 24) + 1) * 32.0f;
+                vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
+            }
+            vkCmdDrawIndexed(cmd, d.count, 1, d.first, 0, 0);
+            last = &d;
+        }
+        vkCmdEndRendering(cmd);
+        if (sorted) {
+            resolve_lists(colour, x0, y0, x1, y1);
+            qilin::host::transition(cmd, colour.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        } else {
+            qilin::host::transition(cmd, colour.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        }
+        check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
+        VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+        cbi.commandBuffer = cmd;
+        VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        si.commandBufferInfoCount = 1;
+        si.pCommandBufferInfos = &cbi;
+        check(vkQueueSubmit2(gpu.queue, 1, &si, fence), "vkQueueSubmit2");
+        t.ready = true;
+        return {colour.image, colour.view, colour.width, colour.height, src.widen};
+    }
+
+    // Multisampling: `count` samples a pixel (1 none; 2, 4, 8), at most what
+    // the device has. The pipelines (their sample count is fixed in them),
+    // the depth buffer and the multisampled image are made again for it; the
+    // pictures already drawn stay.
+    void set_msaa(unsigned count) {
+        uint32_t n = 1;
+        while (n * 2 <= count && n * 2 <= gpu.max_samples) n *= 2;
+        if (n == samples) return;
+        wait();  // only this renderer's work uses them
+        for (auto& [k, p] : pipelines) vkDestroyPipeline(gpu.device, p, nullptr);
+        pipelines.clear();
+        depth.destroy(gpu), multisampled.destroy(gpu);
+        samples = n;
+    }
+
+    void set_anisotropy(unsigned level) {
+        const float a = std::clamp(float(level), 1.0f, std::max(gpu.max_anisotropy, 1.0f));
+        if (a == anisotropy) return;
+        // The samplers, and the texture descriptor sets that name them, are made again as they're used.
+        wait();
+        for (auto& [k, s] : samplers) vkDestroySampler(gpu.device, s, nullptr);
+        samplers.clear();
+        for (auto& [k, t] : textures) t.sets.clear();
+        white.sets.clear();
+        for (VkDescriptorPool p : set_pools) check(vkResetDescriptorPool(gpu.device, p, 0), "vkResetDescriptorPool");
+        anisotropy = a;
+    }
+
+    Picture picture(uint32_t key) const {
+        const auto it = targets.find(key);
+        if (it == targets.end() || !it->second.ready) return {};
+        const Image& c = it->second.colour;
+        return {c.image, c.view, c.width, c.height, it->second.widen};
+    }
+
+    std::vector<uint8_t> read_back() {
+        wait();
+        if (!current) return {};
+        const Image& colour = current->colour;
+        Buffer out = Buffer::host_visible(gpu, VkDeviceSize{colour.width} * colour.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        check(vkResetFences(gpu.device, 1, &fence), "vkResetFences");
+        check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer");
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer");
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {colour.width, colour.height, 1};
+        vkCmdCopyImageToBuffer(cmd, colour.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out.buffer, 1, &region);
+        check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
+        VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+        cbi.commandBuffer = cmd;
+        VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        si.commandBufferInfoCount = 1;
+        si.pCommandBufferInfos = &cbi;
+        check(vkQueueSubmit2(gpu.queue, 1, &si, fence), "vkQueueSubmit2");
+        wait();
+        const auto* p = static_cast<const uint8_t*>(out.mapped);
+        std::vector<uint8_t> px(p, p + out.size);
+        out.destroy(gpu);
+        return px;
+    }
+
+    void destroy() {
+        loader.reset();  // its thread stopped (after what it's reading)
+        if (saver.joinable()) {
+            {
+                const std::lock_guard g(save_mutex);
+                save_quit = true;
+            }
+            save_wake.notify_all();
+            saver.join();
+        }
+        save_pipelines();
+        wait();
+        for (auto& [k, t] : textures) t.image.destroy(gpu);
+        for (Texture& t : retired) t.image.destroy(gpu);
+        white.image.destroy(gpu);
+        for (auto& [k, p] : pipelines) vkDestroyPipeline(gpu.device, p, nullptr);
+        for (auto& [k, s] : samplers) vkDestroySampler(gpu.device, s, nullptr);
+        for (VkDescriptorPool p : set_pools) vkDestroyDescriptorPool(gpu.device, p, nullptr);
+        vkDestroyShaderModule(gpu.device, vert, nullptr);
+        vkDestroyShaderModule(gpu.device, frag, nullptr);
+        vkDestroyShaderModule(gpu.device, frag_punch, nullptr);
+        if (frag_sorted) vkDestroyShaderModule(gpu.device, frag_sorted, nullptr);
+        if (sort_module) vkDestroyShaderModule(gpu.device, sort_module, nullptr);
+        if (sort_pipeline) vkDestroyPipeline(gpu.device, sort_pipeline, nullptr);
+        if (sort_layout) vkDestroyPipelineLayout(gpu.device, sort_layout, nullptr);
+        if (sort_pool) vkDestroyDescriptorPool(gpu.device, sort_pool, nullptr);
+        if (sort_set_layout) vkDestroyDescriptorSetLayout(gpu.device, sort_set_layout, nullptr);
+        heads.destroy(gpu), nodes.destroy(gpu), node_count.destroy(gpu);
+        vkDestroyPipelineLayout(gpu.device, layout, nullptr);
+        vkDestroyDescriptorSetLayout(gpu.device, set_layout, nullptr);
+        vertex_buffer.destroy(gpu), index_buffer.destroy(gpu), staging.destroy(gpu), volume_buffer.destroy(gpu);
+        vkDestroyDescriptorPool(gpu.device, volume_pool, nullptr);
+        vkDestroyDescriptorSetLayout(gpu.device, volume_layout, nullptr);
+        for (auto& [k, t] : targets) t.colour.destroy(gpu);
+        depth.destroy(gpu), multisampled.destroy(gpu);
+        vkDestroyFence(gpu.device, fence, nullptr);
+        vkDestroyCommandPool(gpu.device, pool, nullptr);
+        vkDestroyPipelineCache(gpu.device, pipeline_cache, nullptr);
+    }
+};
+
+Renderer::Renderer(Gpu& gpu, uint32_t scale) : impl_(std::make_unique<Impl>(gpu, std::max(scale, 1u))) { impl_->create(); }
+Renderer::~Renderer() { impl_->destroy(); }
+Picture Renderer::draw(const Source& source) { return impl_->draw(source); }
+void Renderer::set_anisotropy(unsigned level) { impl_->set_anisotropy(level); }
+void Renderer::set_msaa(unsigned samples) { impl_->set_msaa(samples); }
+void Renderer::set_texture_packs(const std::filesystem::path& load, const std::filesystem::path& dump) { impl_->set_texture_packs(load, dump); }
+void Renderer::reload_texture_packs() { impl_->set_texture_packs(impl_->pack_load, impl_->pack_dump, true); }
+void Renderer::wait_texture_packs() {
+    if (impl_->loader) impl_->loader->wait_idle();
+}
+unsigned Renderer::msaa() const { return impl_->samples; }
+size_t Renderer::keep_pipelines(const std::filesystem::path& file) { return impl_->keep_pipelines(file); }
+void Renderer::save_pipelines() { impl_->save_pipelines(); }
+void Renderer::set_per_pixel_sort(bool on) { impl_->per_pixel_sort = on; }
+std::vector<uint8_t> Renderer::read_back() { return impl_->read_back(); }
+Picture Renderer::picture(uint32_t frame_buffer) const { return impl_->picture(frame_buffer); }
+const Renderer::Stats& Renderer::stats() const { return impl_->stats; }
+
+}  // namespace dreamcast::renderer

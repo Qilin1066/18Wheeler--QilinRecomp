@@ -1,0 +1,150 @@
+// The saves' history (dreamcast/src/save_history.cpp): copies kept before a
+// save, five of each, listed; a restore asked for is done at the next start,
+// the present save kept first; what isn't a copy in the history is refused.
+// (From Punch-Out's.)
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+
+#include "save_history.hpp"
+#include "system.hpp"
+
+// The runtime's messages (no runtime here).
+namespace qilin::rt {
+void fatal(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    std::vfprintf(stderr, format, args);
+    va_end(args);
+    std::fputc('\n', stderr);
+    std::exit(70);
+}
+void log(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    std::vfprintf(stderr, format, args);
+    va_end(args);
+    std::fputc('\n', stderr);
+}
+}  // namespace qilin::rt
+
+namespace {
+
+namespace fs = std::filesystem;
+int g_failures = 0;
+
+void check(bool ok, const char* what) {
+    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+    if (!ok) ++g_failures;
+}
+
+std::string image(std::string text) { text.resize(0x20000, '\0'); return text; }
+
+std::string read(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+}
+bool write(const fs::path& p, const std::string& text) {
+    std::string error;
+    const auto bytes = p.filename() == "memory_card_a1.bin" || p.filename() == "flash.bin" ? image(text) : text;
+    return dreamcast::write_file_safely(p, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), error);
+}
+
+}  // namespace
+
+int main() {
+    const fs::path dir = fs::temp_directory_path() / fs::path(u8"dreamcast_save_history_保_é");
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const fs::path card = dir / "memory_card_a1.bin";
+    std::string error;
+
+    check(dreamcast::backup_save(dir, "memory_card_a1.bin", error) && dreamcast::save_backups(dir).empty(),
+          "no save yet: nothing to keep, and no error");
+    check(!dreamcast::backup_save(dir, "notes.txt", error), "only the saves this program keeps");
+    check(write(card, image("save 0")) && read(card) == image("save 0") && !fs::exists(dir / "memory_card_a1.bin.tmp"),
+          "a whole file written through a temporary one");
+
+    // Seven saves: the five latest copies stay, the newest first.
+    for (int k = 0; k < 7; ++k) {
+        check(dreamcast::backup_save(dir, "memory_card_a1.bin", error), "a copy kept before a save");
+        write(card, "save " + std::to_string(k + 1));
+    }
+    std::vector<dreamcast::SaveBackup> list = dreamcast::save_backups(dir);
+    check(list.size() == 5, "five copies kept");
+    check(list.size() == 5 && read(list[0].file) == image("save 6") && read(list[4].file) == image("save 2"), "the newest first, the oldest two gone");
+    check(!list.empty() && list[0].label.rfind("Memory card / ", 0) == 0 && list[0].label.size() == sizeof "Memory card / 2026-11-22 10:41:07" - 1 && !list[0].label.ends_with(" UTC"),
+          "labelled with the save and the computer's own time");
+
+    // A restore of the oldest kept: at the next start, the present save kept first.
+    check(dreamcast::request_save_restore(dir, list[4].file, error) && fs::exists(dir / "restore-save.txt"), "a restore asked for");
+    check(dreamcast::apply_save_restore(dir, error) && read(card) == image("save 2"), "the copy restored at the start");
+    check(!fs::exists(dir / "restore-save.txt"), "the request done and removed");
+    list = dreamcast::save_backups(dir);
+    check(list.size() == 5 && read(list[0].file) == image("save 7"), "the save it replaced is kept, so the restore can be undone");
+    check(dreamcast::apply_save_restore(dir, error), "no request: nothing to do");
+
+    // What isn't a copy in the history is refused, asked for or written by hand.
+    check(!dreamcast::request_save_restore(dir, card, error), "the save itself isn't a copy");
+    check(!dreamcast::request_save_restore(dir, dir / "save-backups" / "memory_card_a1.bin.history" / ".." / ".." / "x.bak", error),
+          "nor a path out of the history");
+    write(dir / "restore-save.txt", "../memory_card_a1.bin\n");
+    check(!dreamcast::apply_save_restore(dir, error) && read(card) == image("save 2") && fs::exists(dir / "restore-save.txt"),
+          "a request naming something else: refused, the save unchanged, the request kept");
+    fs::remove(dir / "restore-save.txt");
+
+    // The flash memory has a history of its own.
+    write(dir / "flash.bin", "flash");
+    check(dreamcast::backup_save(dir, "flash.bin", error), "the flash memory's copy");
+    list = dreamcast::save_backups(dir);
+    bool flash = false;
+    for (const auto& b : list) flash = flash || b.label.rfind("Console flash memory / ", 0) == 0;
+    check(flash && list.size() == 6, "listed beside the memory card's");
+
+    // Requests edited on Windows: UTF-8 BOM and CRLF keep their meaning.
+    list = dreamcast::save_backups(dir);
+    for (const auto& backup : list) {
+        if (backup.label.rfind("Memory card / ", 0) != 0) continue;
+        const auto wanted = read(backup.file);
+        check(dreamcast::request_save_restore(dir, backup.file, error), "request fixture for CRLF");
+        auto request = read(dir / "restore-save.txt");
+        request.pop_back();
+        write(dir / "restore-save.txt", std::string("\xEF\xBB\xBF") + request + "\r\n");
+        check(dreamcast::apply_save_restore(dir, error) && read(card) == wanted, "BOM and CRLF restore request");
+        break;
+    }
+    const auto before = read(card);
+    const auto broken = dir / "save-backups" / "memory_card_a1.bin.history" / "99999999999999999999-000000.bak";
+    write(broken, "truncated");
+    check(!dreamcast::request_save_restore(dir, broken, error) && read(card) == before,
+          "truncated backup cannot replace the working memory card");
+    write(dir / "restore-save.txt", "memory_card_a1.bin.history/" + broken.filename().string() + "\n");
+    check(!dreamcast::apply_save_restore(dir, error) && read(card) == before,
+          "hand-written request cannot restore a truncated backup");
+    fs::remove(dir / "restore-save.txt");
+    fs::remove(broken);
+    write(dir / "restore-save.txt", std::string(1025, 'x'));
+    check(!dreamcast::apply_save_restore(dir, error) && read(card) == before && fs::exists(dir / "restore-save.txt"),
+          "oversized restore request refused without changing the save or request");
+    fs::remove(dir / "restore-save.txt");
+
+    // A history through a directory link could be written but not restored
+    // under backup_path's policy. Refuse it before claiming a recoverable copy.
+    const auto linked = dir / "linked", outside = dir / "outside";
+    fs::create_directories(linked); fs::create_directories(outside);
+    write(linked / "memory_card_a1.bin", image("unchanged"));
+    std::error_code ec;
+    fs::create_directory_symlink(outside, linked / "save-backups", ec);
+    if (!ec) {
+        check(!dreamcast::backup_save(linked, "memory_card_a1.bin", error) && fs::is_empty(outside) &&
+              read(linked / "memory_card_a1.bin") == image("unchanged"), "linked history refused before making an unusable backup");
+    } else std::printf("directory symlink fixture unavailable: %s\n", ec.message().c_str());
+
+    fs::remove_all(dir);
+    std::printf("save_history_test: %s\n", g_failures ? "FAILED" : "passed");
+    return g_failures ? 1 : 0;
+}

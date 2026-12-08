@@ -1,0 +1,1920 @@
+#include <array>
+// Self-contained tests: SHA-256, the SH-4 decoder, IP.BIN and boot-file
+// parsing, function discovery on synthetic programs, and the GD-ROM reader on a synthetic disc image written to a
+// temporary folder. No game files required (runs in CI).
+#include <algorithm>
+#include <bit>
+#include <atomic>
+#include <cstring>
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <initializer_list>
+#include <map>
+#include <print>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "bootfile.hpp"
+#include "cfg.hpp"
+#include "arm/decoder.hpp"
+#include "arm/lifter.hpp"
+#include "decoder.hpp"
+#include "drive.hpp"
+#include "romfont.hpp"
+#include "rtc.hpp"
+#include "bus.hpp"
+#include "transfer.hpp"
+#include "system.hpp"
+#include "gdrom.hpp"
+#include "identify.hpp"
+#include "guest.hpp"
+#include "fiber.hpp"
+#include "memory.hpp"
+#include "lifter.hpp"
+#include "report.hpp"
+#include "sha256.hpp"
+
+using namespace qilin;
+
+namespace {
+
+int failures = 0;
+#define CHECK(cond)                                                                     \
+    do {                                                                                \
+        if (!(cond)) {                                                                  \
+            std::println(stderr, "{}:{}: CHECK failed: {}", __FILE__, __LINE__, #cond); \
+            ++failures;                                                                 \
+        }                                                                               \
+    } while (0)
+
+// ---------------------------------------------------------------- SHA-256
+
+std::vector<uint8_t> pattern(size_t n) {
+    std::vector<uint8_t> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = static_cast<uint8_t>(i * 7 + 3);
+    return v;
+}
+
+void test_sha256() {
+    CHECK(sha256_hex({}) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    const std::string_view abc = "abc";
+    CHECK(sha256_hex({reinterpret_cast<const uint8_t*>(abc.data()), abc.size()}) ==
+          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    // Padding edges: the length fits in the last block, just doesn't, and exact blocks.
+    CHECK(sha256_hex(pattern(55)) == "e7313d333c272e639f790978283f9eb392e843d0f29b7016828bb1daa4aac70b");
+    CHECK(sha256_hex(pattern(56)) == "4324d65f3c103567f5589c710bc08f8523f929a9272e3af36fc968e52abc6c27");
+    CHECK(sha256_hex(pattern(63)) == "81c80242132f230c3bd41b3e63bbcff16107339549214a99614ff26664625055");
+    CHECK(sha256_hex(pattern(64)) == "39e3d7b6b5d075d37d053ad89b24b41bef4f3c29760c84447cab3f3be1882241");
+    CHECK(sha256_hex(pattern(119)) == "9ce7368e4daf32341631b492e80359dc9f594b48453cd0dd5bf0b19279cc177e");
+    CHECK(sha256_hex(pattern(1000)) == "1e9bc38cbf860b9ec31918b065f9b52476c549a782e0e7990bed8ce3868d2371");
+    const std::vector<uint8_t> million(1000000, 'a');
+    CHECK(sha256_hex(million) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
+
+// ---------------------------------------------------------------- decoder
+
+std::string dis(uint16_t word, uint32_t pc = 0x8C010000u) { return sh4::disasm(sh4::decode(word), pc); }
+
+void test_decoder() {
+    using sh4::Op;
+    // Text, as GNU objdump prints it (tools/check/verify_decoder.py compares all 65,536 words).
+    CHECK(dis(0x0009) == "nop");
+    CHECK(dis(0x000B) == "rts");
+    CHECK(dis(0x4F22) == "sts.l pr,@-r15");
+    CHECK(dis(0x2FE6) == "mov.l r14,@-r15");
+    CHECK(dis(0x7FFC) == "add #-4,r15");
+    CHECK(dis(0xE17F) == "mov #127,r1");
+    CHECK(dis(0xE180) == "mov #-128,r1");
+    CHECK(dis(0x80AA) == "mov.b r0,@(10,r10)");
+    CHECK(dis(0x81AA) == "mov.w r0,@(20,r10)");
+    CHECK(dis(0x1AAA) == "mov.l r10,@(40,r10)");
+    CHECK(dis(0x5AB3) == "mov.l @(12,r11),r10");
+    CHECK(dis(0xC2AA) == "mov.l r0,@(680,gbr)");
+    CHECK(dis(0xCDAA) == "and.b #170,@(r0,gbr)");
+    CHECK(dis(0x0AC2) == "stc r4_bank,r10");
+    CHECK(dis(0x000F) == "mac.l @r0+,@r0+");
+    CHECK(dis(0x4A5F) == "mac.w @r5+,@r10+");
+    CHECK(dis(0xF2FD) == "fsca fpul,dr2");
+    CHECK(dis(0xFA7D) == "fsrra fr10");
+    CHECK(dis(0xF6ED) == "fipr fv8,fv4");
+    CHECK(dis(0xF9FD) == "ftrv xmtrx,fv8");
+    CHECK(dis(0xF12E) == "fmac fr0,fr2,fr1");
+    CHECK(dis(0xF3FD) == "fschg");
+    CHECK(dis(0xFBFD) == "frchg");
+    CHECK(dis(0x8D00) == "bt.s 0x8c010004");
+
+    // PC-relative: mov.w from pc + 4, mov.l and mova from the longword at or before pc + 4.
+    CHECK(dis(0x9102, 0x8C010000u) == "mov.w 0x8c010008,r1");
+    CHECK(dis(0x9102, 0x8C010002u) == "mov.w 0x8c01000a,r1");
+    CHECK(dis(0xD101, 0x8C010000u) == "mov.l 0x8c010008,r1");
+    CHECK(dis(0xD101, 0x8C010002u) == "mov.l 0x8c010008,r1");
+    CHECK(dis(0xC701, 0x8C010002u) == "mova 0x8c010008,r0");
+    // Branches: pc + 4 + signed displacement * 2.
+    CHECK(dis(0xA003, 0x8C010000u) == "bra 0x8c01000a");
+    CHECK(dis(0xAFFF, 0x8C010000u) == "bra 0x8c010002");
+    CHECK(dis(0xB800, 0x8C010000u) == "bsr 0x8c00f004");
+    CHECK(dis(0x8BFE, 0x8C010000u) == "bf 0x8c010000");
+    CHECK(sh4::decode(0xA7FF).branch_target(0x8C010000u) == 0x8C011002u);
+
+    // Not instructions on the SH7091.
+    // (0x4036 and 0x403A are the SH-4A's `ldc.l @rN+,sgr` and `ldc rN,sgr`.)
+    for (const unsigned w : {0x0000u, 0x0001u, 0xFFFDu, 0xF7FDu, 0xF1ADu, 0xF1BDu, 0x4036u, 0x403Au,
+                             0xF0CDu, 0x8200u, 0x8600u, 0x8A00u, 0x8E00u, 0xFFFFu}) {
+        CHECK(!sh4::decode(static_cast<uint16_t>(w)).valid());
+        CHECK(dis(static_cast<uint16_t>(w)) == std::format(".word 0x{:04x}", w));
+    }
+
+    // Properties the analysis will lean on.
+    const auto flags = [](uint16_t w) { return sh4::spec(sh4::decode(w).op).flags; };
+    CHECK(sh4::decode(0x400B).op == Op::jsr);
+    CHECK((flags(0x400B) & (sh4::kBranch | sh4::kDelayed | sh4::kCall | sh4::kIndirect)) ==
+          (sh4::kBranch | sh4::kDelayed | sh4::kCall | sh4::kIndirect));
+    CHECK((flags(0x8900) & sh4::kConditional) && !(flags(0x8900) & sh4::kDelayed));  // bt
+    CHECK((flags(0x8D00) & sh4::kConditional) && (flags(0x8D00) & sh4::kDelayed));   // bt.s
+    CHECK((flags(0x000B) & sh4::kReturn) && (flags(0x000B) & sh4::kDelayed));
+    CHECK((flags(0xD000) & sh4::kPcRelative) && (flags(0xD000) & sh4::kSlotIllegal));
+    CHECK(flags(0xF00C) & sh4::kFpSize);       // fmov
+    CHECK(flags(0xF000) & sh4::kFpPrecision);  // fadd
+    CHECK(flags(0x400E) & sh4::kPrivileged);   // ldc rN,sr
+    CHECK(!(flags(0x401E) & sh4::kPrivileged));  // ldc rN,gbr
+
+    // Every form decodes back to itself, and every valid word belongs to
+    // exactly the form the table gives it.
+    size_t valid = 0;
+    for (uint32_t w = 0; w < 65536; ++w) {
+        const sh4::Insn in = sh4::decode(static_cast<uint16_t>(w));
+        if (!in.valid()) continue;
+        ++valid;
+        const sh4::Spec& s = sh4::spec(in.op);
+        CHECK((w & s.mask) == s.match);
+    }
+    CHECK(sh4::specs().size() == static_cast<size_t>(Op::count_) - 1);
+    for (const sh4::Spec& s : sh4::specs()) CHECK(sh4::decode(s.match).op == s.op);
+    // The count the binutils cross-check agreed on (docs/recompiler-core.md).
+    CHECK(valid == sh4::kValidWords);
+}
+
+// ---------------------------------------------------------------- IP.BIN and the boot file
+
+void put_field(std::vector<uint8_t>& d, size_t offset, size_t size, std::string_view text) {
+    std::memset(d.data() + offset, ' ', size);
+    std::memcpy(d.data() + offset, text.data(), std::min(size, text.size()));
+}
+
+std::vector<uint8_t> synthetic_ip_bin() {
+    std::vector<uint8_t> ip(kIpBinSize, 0);
+    put_field(ip, 0x00, 16, "SEGA SEGAKATANA");
+    put_field(ip, 0x10, 16, "SEGA ENTERPRISES");
+    put_field(ip, 0x20, 16, "ABCD GD-ROM1/1");
+    put_field(ip, 0x30, 8, "JUE");
+    put_field(ip, 0x38, 8, "0799A10");
+    put_field(ip, 0x40, 10, "T-00000");
+    put_field(ip, 0x4A, 6, "V1.002");
+    put_field(ip, 0x50, 16, "20001130");
+    put_field(ip, 0x60, 16, "1ST_READ.BIN");
+    put_field(ip, 0x70, 16, "QILIN TESTS");
+    put_field(ip, 0x80, 128, "A SYNTHETIC DISC");
+    return ip;
+}
+
+void test_ip_bin() {
+    std::vector<uint8_t> bytes = synthetic_ip_bin();
+    const auto ip = IpBin::parse(bytes);
+    CHECK(ip.has_value());
+    if (ip) {
+        CHECK(ip->hardware_id == "SEGA SEGAKATANA");
+        CHECK(ip->device_info == "ABCD GD-ROM1/1");
+        CHECK(ip->area_symbols == "JUE");
+        CHECK(ip->product_number == "T-00000");
+        CHECK(ip->version == "V1.002");
+        CHECK(ip->release_date == "20001130");
+        CHECK(ip->boot_file == "1ST_READ.BIN");
+        CHECK(ip->title == "A SYNTHETIC DISC");
+        CHECK(!ip->uses_windows_ce);
+        CHECK(ip->supports_vga);
+    }
+    put_field(bytes, 0x38, 8, "0799A01");
+    const auto ce = IpBin::parse(bytes);
+    CHECK(ce && ce->uses_windows_ce && !ce->supports_vga);
+
+    // The first 256 bytes are enough; fewer, another console's ID, bytes
+    // that aren't text, a bad peripherals field or no boot file are refused.
+    CHECK(IpBin::parse(std::span(bytes).first(0x100)).has_value());
+    CHECK(!IpBin::parse(std::span(bytes).first(0xFF)));
+    auto bad = synthetic_ip_bin();
+    put_field(bad, 0x00, 16, "SEGA SEGASATURN");
+    CHECK(!IpBin::parse(bad));
+    bad = synthetic_ip_bin();
+    bad[0x85] = 0;
+    CHECK(!IpBin::parse(bad));
+    bad = synthetic_ip_bin();
+    put_field(bad, 0x38, 8, "07Z9A10");
+    CHECK(!IpBin::parse(bad));
+    bad = synthetic_ip_bin();
+    put_field(bad, 0x60, 16, "");
+    CHECK(!IpBin::parse(bad));
+}
+
+void test_boot_file() {
+    // mov.l 0x8c010004,r1 ; rts ; a literal ; nop
+    const std::vector<uint8_t> bytes = {0x00, 0xD1, 0x0B, 0x00, 0x78, 0x56, 0x34, 0x12, 0x09, 0x00};
+    const auto boot = BootFile::parse(bytes);
+    CHECK(boot.has_value());
+    if (boot) {
+        CHECK(boot->base() == 0x8C010000u && boot->entry() == 0x8C010000u && boot->end() == 0x8C01000Au);
+        CHECK(boot->sha256 == sha256_hex(bytes));
+        CHECK(boot->u16(0x8C010000u) == 0xD100);
+        CHECK(boot->u32(0x8C010004u) == 0x12345678u);
+        CHECK(boot->u8(0x8C010009u) == 0x00);
+        CHECK(boot->mapped(0x8C010009u) && !boot->mapped(0x8C01000Au) && !boot->mapped(0x8C00FFFFu));
+        CHECK(!boot->mapped(0x8C010008u, 4));
+        bool threw = false;
+        try {
+            (void)boot->u32(0x8C010008u);
+        } catch (const BootFileError&) {
+            threw = true;
+        }
+        CHECK(threw);
+        CHECK(known_build(boot->sha256) == nullptr);
+        const KnownBuild* game = known_build("0cc3b6eae916cf98482f6effc7bf2964dfcd44ae9c2dc91c16e059185324f806");
+        CHECK(game && game->file == "1ST_READ.BIN" && game->version == "V1.700" && game->product_number == "MK-5106450");
+        const std::string json = to_json(*boot, nullptr);
+        CHECK(json.contains("\"build\": null"));
+        CHECK(json.contains("\"load_address\": \"0x8C010000\""));
+    }
+    CHECK(!BootFile::parse({}));
+    const std::vector<uint8_t> too_big((16u << 20) - 0x10000 + 2);
+    CHECK(!BootFile::parse(too_big));
+    CHECK(BootFile::parse(std::span(too_big).first(too_big.size() - 2)).has_value());
+    CHECK(json_string("a\"b\\c\n") == "\"a\\\"b\\\\c\\u000a\"");
+}
+
+// ---------------------------------------------------------------- function discovery
+
+BootFile program(std::initializer_list<unsigned> words) {
+    std::vector<uint8_t> bytes;
+    for (const unsigned w : words) {
+        bytes.push_back(static_cast<uint8_t>(w));
+        bytes.push_back(static_cast<uint8_t>(w >> 8));
+    }
+    return *BootFile::parse(bytes);
+}
+
+void test_cfg() {
+    constexpr uint32_t B = 0x8C010000u;
+    // Five functions, each found a different way.
+    const BootFile boot = program({
+        /* 00 main */ 0xD102,  // mov.l 0x0c,r1      (the address of A)
+        /* 02 */ 0x410B,       // jsr @r1
+        /* 04 */ 0x0009,       // nop
+        /* 06 */ 0x000B,       // rts
+        /* 08 */ 0x0009,       // nop
+        /* 0a */ 0x0000,       // padding
+        /* 0c */ 0x0010, 0x8C01,
+        /* 10 A */ 0x6043,     // mov r4,r0
+        /* 12 */ 0xE103,       // mov #3,r1
+        /* 14 */ 0x3012,       // cmp/hs r1,r0
+        /* 16 */ 0x890B,       // bt 0x30            (default)
+        /* 18 */ 0x4000,       // shll r0
+        /* 1a */ 0x6103,       // mov r0,r1
+        /* 1c */ 0xC701,       // mova 0x24,r0
+        /* 1e */ 0x001D,       // mov.w @(r0,r1),r0
+        /* 20 */ 0x0023,       // braf r0
+        /* 22 */ 0x0009,       // nop
+        /* 24 */ 0x0006, 0x0008, 0x000C,  // table: 0x2a, 0x2c, 0x30
+        /* 2a */ 0xE001,       // mov #1,r0
+        /* 2c */ 0x000B,       // rts
+        /* 2e */ 0x0009,       // nop
+        /* 30 */ 0xD301,       // mov.l 0x38,r3      (the address of C)
+        /* 32 */ 0x432B,       // jmp @r3            (a tail call)
+        /* 34 */ 0x0009,       // nop
+        /* 36 */ 0x0000,       // padding
+        /* 38 */ 0x0040, 0x8C01,
+        /* 3c */ 0x0000, 0x0000,
+        /* 40 C */ 0xD201,     // mov.l 0x48,r2      (the address of D: a callback, never called here)
+        /* 42 */ 0x000B,       // rts
+        /* 44 */ 0x0009,       // nop
+        /* 46 */ 0x0000,
+        /* 48 */ 0x0050, 0x8C01,
+        /* 4c */ 0x0000, 0x0000,
+        /* 50 D */ 0x000B,     // rts
+        /* 52 */ 0x0009,       // nop
+        /* 54 E */ 0xE000,     // mov #0,r0          (nothing refers to E: found as the gap after D)
+        /* 56 */ 0x000B,       // rts
+        /* 58 */ 0x0009,       // nop
+        /* 5a */ 0xFFFF, 0xFFFF,  // data
+    });
+    Cfg cfg(boot);
+    cfg.run();
+    const auto& fns = cfg.functions();
+    CHECK(fns.size() == 5);
+    if (fns.size() == 5) {
+        const auto origin = [&](uint32_t a) { return fns.contains(B + a) ? fns.at(B + a).origin : Origin::Gap; };
+        CHECK(fns.contains(B) && origin(0x00) == Origin::Entry);
+        CHECK(fns.contains(B + 0x10) && origin(0x10) == Origin::Call);
+        CHECK(fns.contains(B + 0x40) && origin(0x40) == Origin::TailCall);
+        CHECK(fns.contains(B + 0x50) && origin(0x50) == Origin::Literal);
+        CHECK(fns.contains(B + 0x54) && origin(0x54) == Origin::Gap);
+    }
+    if (fns.contains(B)) {
+        const Function& f = fns.at(B);
+        CHECK(f.calls.size() == 1 && f.calls.at(B + 0x02) == B + 0x10);
+        CHECK(f.insns.size() == 5 && f.slots.size() == 2 && f.returns && f.end == B + 0x0A);
+        CHECK(f.literals.size() == 1 && f.literals.at(B + 0x0C) == 4);
+    }
+    if (fns.contains(B + 0x10)) {
+        const Function& f = fns.at(B + 0x10);
+        CHECK(f.jtabs.size() == 1);
+        if (f.jtabs.size() == 1) {
+            CHECK(f.jtabs[0].at == B + 0x20 && f.jtabs[0].table == B + 0x24);
+            CHECK(f.jtabs[0].targets == std::vector<uint32_t>({B + 0x2A, B + 0x2C, B + 0x30}));
+        }
+        CHECK(f.movas.empty());  // the mova is the table's, not a literal's
+        CHECK(f.tails.size() == 1 && f.tails.at(B + 0x32) == B + 0x40);
+        CHECK(f.itails.empty() && f.clean() && f.returns);
+        CHECK(f.leaders.contains(B + 0x2A) && f.leaders.contains(B + 0x2C) && f.leaders.contains(B + 0x30) &&
+              f.leaders.contains(B + 0x18));
+    }
+    CHECK(cfg.suspects().empty());
+    CHECK(cfg.rejected() == std::vector<uint32_t>({B + 0x5A}));
+    const Coverage c = cfg.coverage();
+    CHECK(c.lo == B && c.hi == B + 0x5A && c.after == 4 && c.before == 0);
+    CHECK(c.literal == 12 && c.table == 6 && c.padding == 14 && c.unknown == 0);
+    CHECK(c.code + c.literal + c.table + c.padding == 0x5A);
+    CHECK(cfg.to_json().contains("\"origin\": \"literal pointer\""));
+    CHECK(percent(1, 3, 2) == "33.33%" && percent(2, 3, 0) == "67%" && percent(0, 0, 1) == "n/a");
+
+    // Constants where paths join: the same value on both is kept, different values aren't.
+    const auto join = [](unsigned second_literal_load) {
+        return program({
+            /* 00 */ 0xD103,   // mov.l 0x10,r1
+            /* 02 */ 0x8900,   // bt 0x06
+            /* 04 */ second_literal_load,
+            /* 06 */ 0x410B,   // jsr @r1
+            /* 08 */ 0x0009,   // nop
+            /* 0a */ 0x000B,   // rts
+            /* 0c */ 0x0009,   // nop
+            /* 0e */ 0x0000,
+            /* 10 */ 0x0018, 0x8C01,
+            /* 14 */ 0x001C, 0x8C01,
+            /* 18 */ 0x000B, 0x0009,
+            /* 1c */ 0x000B, 0x0009,
+        });
+    };
+    {
+        const BootFile same = join(0xD102);       // mov.l 0x10,r1 again
+        const Function f = Cfg(same).explore(B, same.end());
+        CHECK(f.calls.size() == 1 && f.icalls.empty());
+        const BootFile different = join(0xD103);  // mov.l 0x14,r1
+        const Function g = Cfg(different).explore(B, different.end());
+        CHECK(g.calls.empty() && g.icalls == std::vector<uint32_t>({B + 0x06}));
+        // A call forgets every register: the second jsr isn't resolved.
+        const BootFile twice = program({0xD103, 0x410B, 0x0009, 0x410B, 0x0009, 0x000B, 0x0009, 0x0000, 0x000A, 0x8C01});
+        const Function h = Cfg(twice).explore(B, twice.end());
+        CHECK(h.calls.size() == 1 && h.icalls == std::vector<uint32_t>({B + 0x06}));
+    }
+    // Delay slots: a branch can't sit in one; a branch into one is recorded.
+    {
+        const BootFile nested = program({0xA000, 0xA000, 0x0009, 0x000B, 0x0009});  // bra ; bra
+        const Function f = Cfg(nested).explore(B, nested.end());
+        CHECK(f.bad_slots == std::vector<uint32_t>({B}) && !f.clean());
+        // bf 0x04 ; bra 0x06 ; (04, the slot) nop ; (06) rts ; nop
+        const BootFile into = program({0x8B00, 0xA000, 0x0009, 0x000B, 0x0009});
+        const Function g = Cfg(into).explore(B, into.end());
+        CHECK(g.slot_targets == std::vector<uint32_t>({B + 0x04}) && !g.clean());
+        // The slot runs before the jump but after it reads its register:
+        // jmp @r1 with "mov #0,r1" in the slot still goes where r1 pointed
+        // (and a jump forward through a constant is a tail call).
+        const BootFile order = program({0xD101, 0x412B, 0xE100, 0x0000, 0x000C, 0x8C01, 0x000B, 0x0009});
+        const Function h = Cfg(order).explore(B, order.end());
+        CHECK(h.clean() && h.insns.size() == 3 && h.tails.size() == 1 && h.tails.at(B + 0x02) == B + 0x0C);
+    }
+    // Reaching a word that isn't an instruction, and running off the image.
+    {
+        const BootFile junk = program({0x0009, 0xFFFF});
+        CHECK(Cfg(junk).explore(B, junk.end()).bad == std::vector<uint32_t>({B + 2}));
+        const BootFile off = program({0x0009, 0x0009});
+        CHECK(Cfg(off).explore(B, off.end()).bad == std::vector<uint32_t>({B + 2}));
+    }
+
+    // A forward bra once PR is restored is a tail call; without that it is a branch.
+    {
+        // sts.l pr,@-r15 ; bra 0x0a ; lds.l @r15+,pr ; rts ; nop ; (0a) rts ; nop
+        const BootFile tail = program({0x4F22, 0xA002, 0x4F26, 0x000B, 0x0009, 0x000B, 0x0009});
+        const Function f = Cfg(tail).explore(B, tail.end());
+        CHECK(f.tails.size() == 1 && f.tails.at(B + 0x02) == B + 0x0A && f.insns.size() == 3);
+        const BootFile branch = program({0x4F22, 0xA002, 0x0009, 0x000B, 0x0009, 0x000B, 0x0009});
+        const Function g = Cfg(branch).explore(B, branch.end());
+        CHECK(g.tails.empty() && g.insns.size() == 5 && g.returns);
+    }
+    // A function known only from a pointer in data, a run of data that code
+    // refers to, and candidates in it that must be turned down.
+    {
+        const BootFile boot2 = program({
+            /* 00 main */ 0xD103,  // mov.l 0x10,r1     (the address of data at 0x30)
+            /* 02 */ 0xB01D,       // bsr 0x40
+            /* 04 */ 0x0009,       // nop
+            /* 06 */ 0x000B,       // rts
+            /* 08 */ 0x0009,       // nop
+            /* 0a */ 0x0000, 0x0000, 0x0000,
+            /* 10 */ 0x0030, 0x8C01,
+            /* 14 F */ 0xE000,     // mov #0,r0         (only a pointer in the data names F)
+            /* 16 */ 0x000B,       // rts
+            /* 18 */ 0x0009,       // nop
+            /* 1a */ 0x0000,
+            /* 1c */ 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
+            /* 30 */ 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
+            /* 38 */ 0x0014, 0x8C01,  // a pointer to F
+            /* 3c */ 0xFFFF, 0xFFFF,
+            /* 40 H */ 0x000B,     // rts
+            /* 42 */ 0x0009,       // nop
+        });
+        Cfg cfg2(boot2);
+        cfg2.run();
+        const auto& fns2 = cfg2.functions();
+        CHECK(fns2.size() == 3);
+        CHECK(fns2.contains(B + 0x14) && fns2.at(B + 0x14).origin == Origin::DataPointer);
+        CHECK(fns2.contains(B + 0x40) && fns2.at(B + 0x40).origin == Origin::Call);
+        CHECK(cfg2.rejected() == std::vector<uint32_t>({B + 0x1C, B + 0x30}));
+        const Coverage c2 = cfg2.coverage();
+        CHECK(c2.lo == B && c2.hi == B + 0x44);
+        CHECK(c2.code == 20 && c2.literal == 4 && c2.padding == 6 && c2.data == 38 && c2.data_runs == 1);
+        CHECK(c2.data_references == 1 && c2.dead == 0 && c2.unknown == 0);
+        CHECK(cfg2.trial(B + 0x1C).contains("would be rejected"));
+        CHECK(cfg2.trial(B + 0x14).contains("already a function"));
+    }
+    // Bytes a function jumps over and nothing refers to are dead, not unknown.
+    {
+        // bra 0x0a ; nop ; six bytes of junk ; (0a) rts ; nop
+        const BootFile over = program({0xA003, 0x0009, 0xFFFF, 0xFFFF, 0xFFFF, 0x000B, 0x0009});
+        Cfg cfg3(over);
+        cfg3.run();
+        const Coverage c3 = cfg3.coverage();
+        CHECK(cfg3.functions().size() == 1 && c3.code == 8 && c3.dead == 6 && c3.unknown == 0);
+    }
+    // A function falling into the one it tail-calls, once its epilogue is done (the game's
+    // 0x8C07D9E6 into 0x8C07DB88): a call from code found later makes the second one a function
+    // of its own, and the caller is kept though the first runs into it.
+    {
+        const BootFile fall = program({
+            /* 00 main */ 0xD102,  // mov.l 0x0c,r1     (the address of X)
+            /* 02 */ 0x410B,       // jsr @r1
+            /* 04 */ 0x0009,       // nop
+            /* 06 */ 0x000B,       // rts
+            /* 08 */ 0x0009,       // nop
+            /* 0a */ 0x0000,
+            /* 0c */ 0x0010, 0x8C01,
+            /* 10 X */ 0x4F22,     // sts.l pr,@-r15
+            /* 12 */ 0xE001,       // mov #1,r0
+            /* 14 */ 0x4F26,       // lds.l @r15+,pr    (and on into Y)
+            /* 16 Y */ 0xE002,     // mov #2,r0
+            /* 18 */ 0x000B,       // rts
+            /* 1a */ 0x0009,       // nop
+            /* 1c Z */ 0x4F22,     // sts.l pr,@-r15    (the gap after X: nothing else names it)
+            /* 1e */ 0xBFFA,       // bsr 0x16          (Y, inside X until now)
+            /* 20 */ 0x0009,       // nop
+            /* 22 */ 0x4F26,       // lds.l @r15+,pr
+            /* 24 */ 0x000B,       // rts
+            /* 26 */ 0x0009,       // nop
+        });
+        Cfg cfg4(fall);
+        cfg4.run();
+        const auto& fns4 = cfg4.functions();
+        CHECK(fns4.size() == 4);
+        CHECK(fns4.contains(B + 0x16) && fns4.at(B + 0x16).origin == Origin::Call);
+        CHECK(fns4.contains(B + 0x1C) && fns4.at(B + 0x1C).origin == Origin::Gap);
+        CHECK(fns4.contains(B + 0x10) && fns4.at(B + 0x10).falls_into == B + 0x16 && fns4.at(B + 0x10).end == B + 0x16);
+        CHECK(cfg4.coverage().unknown == 0);
+    }
+
+    // A callback rejected before another callback reveals a shared tail entry
+    // must be reconsidered. The first callback is too long to be an entry stub.
+    {
+        const BootFile late = program({
+            /* 00 */ 0xD103, 0x410B, 0x0009, 0xD203, 0xD303, 0x000B, 0x0009, 0x0000,
+            /* 10 */ 0x0020, 0x8C01, 0x0030, 0x8C01, 0x0050, 0x8C01, 0xFFFF, 0xFFFF,
+            /* 20 X */ 0x4F22, 0xE001, 0x4F26,
+            /* 26 Y */ 0xE002, 0x000B, 0x0009, 0xFFFF, 0xFFFF,
+            /* 30 A */ 0x0009, 0x0009, 0x0009, 0x0009, 0x0009, 0x0009, 0x0009, 0x0009,
+            /* 40 */ 0xAFF1, 0x0009, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
+            /* 50 B */ 0x4F22, 0xBFE8, 0x0009, 0x4F26, 0x000B, 0x0009,
+        });
+        Cfg cfg_late(late);
+        cfg_late.run();
+        const auto& found = cfg_late.functions();
+        CHECK(found.size() == 5);
+        CHECK(found.contains(B + 0x26));
+        CHECK(found.contains(B + 0x30));
+        if (found.contains(B + 0x30)) CHECK(found.at(B + 0x30).tails.at(B + 0x40) == B + 0x26);
+        CHECK(std::ranges::find(cfg_late.rejected(), B + 0x30) == cfg_late.rejected().end());
+    }
+
+    // Floating-point mode: FPSCR's PR, SZ and FR followed through the function.
+    {
+        using Modes = std::vector<std::pair<uint32_t, uint8_t>>;
+        // A mode as fp_modes stores it: the bits, all three known.
+        const auto all_known = [](unsigned bits) { return static_cast<uint8_t>(bits | kFpAll << 4); };
+        const auto at = [](uint32_t pc, uint8_t mode) { return std::pair<uint32_t, uint8_t>(pc, mode); };
+        const auto fp = [](std::initializer_list<unsigned> words) {
+            const BootFile image = program(words);
+            return Cfg(image).explore(0x8C010000u, image.end());
+        };
+        // The compiler's change of precision: sts fpscr ; or/and mask ; lds fpscr.
+        const auto precision = [&](unsigned in_double) {
+            return fp({
+                /* 00 */ 0x006A,  // sts fpscr,r0
+                /* 02 */ 0xD105,  // mov.l 0x18,r1      (0x00080000: PR)
+                /* 04 */ 0x201B,  // or r1,r0
+                /* 06 */ 0x406A,  // lds r0,fpscr
+                /* 08 */ in_double,
+                /* 0a */ 0x006A,  // sts fpscr,r0
+                /* 0c */ 0xD103,  // mov.l 0x1c,r1      (0xFFF7FFFF)
+                /* 0e */ 0x2019,  // and r1,r0
+                /* 10 */ 0x406A,  // lds r0,fpscr
+                /* 12 */ 0xF210,  // fadd fr1,fr2       (single again)
+                /* 14 */ 0x000B, 0x0009, 0x0000, 0x0008, 0xFFFF, 0xFFF7,
+            });
+        };
+        const Function f = precision(0xF210);  // fadd fr1,fr2
+        CHECK(f.fp_modes == Modes({at(B + 0x08, all_known(kFpPr)), at(B + 0x12, all_known(0))}));
+        CHECK(f.fp_unknown.empty() && f.fp_wrong.empty() && f.fp_leaks.empty() && f.changes_fp_mode);
+        // fipr is single precision only: reached with PR set, it is wrong.
+        const Function g = precision(0xF0ED);
+        CHECK(g.fp_wrong == std::vector<uint32_t>({B + 0x08}) && g.fp_unknown.empty());
+        // fcnvsd is double precision only: with PR set it is right.
+        const Function g2 = precision(0xF0AD);
+        CHECK(g2.fp_wrong.empty() && g2.fp_unknown.empty());
+
+        // fschg ; fmov fr0,fr1 ; fschg ; rts ; nop
+        const Function h = fp({0xF3FD, 0xF10C, 0xF3FD, 0x000B, 0x0009});
+        CHECK(h.fp_modes == Modes({at(B + 0x02, all_known(kFpSz))}) && h.fp_leaks.empty() && h.changes_fp_mode);
+        // Returning with the mode changed: that is the function's exit mode, which its callers go on in.
+        const Function ex = fp({0xF3FD, 0x000B, 0x0009});  // fschg ; rts ; nop
+        CHECK(ex.fp_leaks.empty() && ex.fp_exit_seen && ex.fp_exit == kFpSz && ex.fp_exit_known == kFpAll);
+        // So does calling out in a changed mode; after the call the mode is the entry mode again.
+        const Function call = fp({0xFBFD, 0xB002, 0x0009, 0xF10C, 0x000B, 0x0009});  // frchg ; bsr ; nop ; fmov ; rts ; nop
+        CHECK(call.fp_leaks == std::vector<uint32_t>({B + 0x02}));
+        CHECK(call.fp_modes == Modes({at(B + 0x06, all_known(0))}));
+        // A mode loaded from a register nothing is known about: unproven.
+        const Function u = fp({0x446A, 0xF210, 0x000B, 0x0009});  // lds r4,fpscr ; fadd ; rts ; nop
+        CHECK(u.fp_unknown == std::vector<uint32_t>({B + 0x02}) && u.fp_leaks.empty() && u.fp_exit_known == 0);
+        // Saved and restored around a change: sts.l fpscr,@-r15 ; fschg ; lds.l @r15+,fpscr ; fmov ; rts ; nop
+        const Function sv = fp({0x4F62, 0xF3FD, 0x4F66, 0xF10C, 0x000B, 0x0009});
+        CHECK(sv.fp_modes == Modes({at(B + 0x06, all_known(0))}) && sv.fp_leaks.empty() && sv.fp_unknown.empty());
+        // A caller goes on in its callee's exit mode: bsr callee ; nop ; fmov fr0,fr2 ; rts ; nop ;
+        // callee: fschg ; rts ; nop. The fmov after the call is a 64-bit move.
+        {
+            const BootFile two = program({0xB003, 0x0009, 0xF20C, 0x000B, 0x0009, 0xF3FD, 0x000B, 0x0009});
+            Cfg cx(two);  // a Cfg keeps a reference to its boot file
+            cx.run();
+            const Function& caller = cx.functions().at(B);
+            CHECK(caller.fp_modes == Modes({at(B + 0x04, all_known(kFpSz))}) && caller.fp_unknown.empty());
+            CHECK(caller.fp_exit == kFpSz && caller.fp_exit_known == kFpAll);  // and returns in it too
+        }
+        // A function with no floating point has nothing to prove.
+        const Function none = fp({0xE000, 0x000B, 0x0009});
+        CHECK(none.fp_modes.empty() && !none.changes_fp_mode && none.fp_leaks.empty());
+    }
+
+    // What an instruction writes.
+    const auto writes = [](uint16_t w) { return sh4::gpr_writes(sh4::decode(w)); };
+    CHECK(writes(0x6123) == 1u << 1);                // mov r2,r1
+    CHECK(writes(0x6126) == (1u << 1 | 1u << 2));    // mov.l @r2+,r1
+    CHECK(writes(0x2126) == 1u << 1);                // mov.l r2,@-r1
+    CHECK(writes(0x2122) == 0);                      // mov.l r2,@r1
+    CHECK(writes(0x3120) == 0);                      // cmp/eq r2,r1
+    CHECK(writes(0x8801) == 0);                      // cmp/eq #1,r0
+    CHECK(writes(0xC901) == 1);                      // and #1,r0
+    CHECK(writes(0x8412) == 1);                      // mov.b @(2,r1),r0
+    CHECK(writes(0x0127) == 0);                      // mul.l r2,r1
+    CHECK(writes(0x012F) == (1u << 1 | 1u << 2));    // mac.l @r2+,@r1+
+    CHECK(writes(0x4110) == 1u << 1);                // dt r1
+    CHECK(writes(0x410B) == 0);                      // jsr @r1
+    CHECK(writes(0x012A) == 1u << 1);                // sts pr,r1
+    CHECK(writes(0x412A) == 0);                      // lds r1,pr
+    CHECK(writes(0xF129) == 1u << 2);                // fmov @r2+,fr1
+    CHECK(writes(0xFFFF) == 0);
+}
+
+// ---------------------------------------------------------------- lifter and runtime helpers
+
+void test_lifter() {
+    constexpr uint32_t B = 0x8C010000u;
+    // mov.l L,r1 ; jsr @r1 ; nop ; bt.s 0x12 ; clrt ; mov #1,r0 ; bra 0x12 ; nop ; ... ; (12) rts ; nop ; (18) L
+    const BootFile boot = program({
+        /* 00 */ 0x4F22,  // sts.l pr,@-r15
+        /* 02 */ 0xD105,  // mov.l 0x18,r1      (the address of the callee)
+        /* 04 */ 0x410B,  // jsr @r1
+        /* 06 */ 0x6143,  // mov r4,r1          (in the slot: after the target is read)
+        /* 08 */ 0x8D03,  // bt.s 0x12
+        /* 0a */ 0x0008,  // clrt               (in the slot: after the condition is read)
+        /* 0c */ 0xE001,  // mov #1,r0
+        /* 0e */ 0xA000,  // bra 0x12
+        /* 10 */ 0x0009,  // nop
+        /* 12 */ 0x4F26,  // lds.l @r15+,pr
+        /* 14 */ 0x000B,  // rts
+        /* 16 */ 0x6F56,  // mov.l @r5+,r15     (in the slot: after PR is read)
+        /* 18 */ 0x001C, 0x8C01,
+        /* 1c callee */ 0x000B,  // rts
+        /* 1e */ 0x0009,
+    });
+    Cfg cfg(boot);
+    cfg.run();
+    CHECK(cfg.functions().size() == 2);
+    const Lifter lifter(cfg);
+    if (cfg.functions().contains(B)) {
+        const LiftResult r = lifter.lift(cfg.functions().at(B));
+        CHECK(r.ok);
+        const std::string& code = r.code;
+        CHECK(code.contains("void fn_8c010000(rt::Context& c) {"));
+        // A push: the value stored, then the decrement.
+        CHECK(code.contains("rt::st32(r15 - 4, c.pr); r15 -= 4;"));
+        // The literal is a constant; the call is direct, sets PR, runs the slot, and checks the return.
+        CHECK(code.contains("r1 = 0x8c01001cu;"));
+        CHECK(code.contains("{ c.pr = 0x8c010008u; r1 = r4; QILIN_OUT fn_8c01001c(c); "
+                            "rt::returned_to(c, 0x8c010008u, 0x8c010004u); QILIN_IN }"));
+        // bt.s: the condition from before the slot.
+        CHECK(code.contains("{ const bool take = t; t = 0; if (take) goto L_8c010012; }"));
+        CHECK(code.contains("goto L_8c010012;\nL_8c010012:\n"));
+        // rts: PR from before the slot, which here pops into r15.
+        CHECK(code.contains("{ const uint32_t ret = c.pr; QILIN_PC(0x8c010016u); r15 = rt::ld32(r5); r5 += 4; "
+                            "QILIN_OUT c.ret = ret; return; }"));
+        // Registers written go back to the context; registers used are read again after a call.
+        CHECK(code.contains("#define QILIN_OUT c.r[0] = r0; c.r[1] = r1; c.r[5] = r5; c.r[15] = r15; c.t = t;\n"));
+        CHECK(code.contains("#define QILIN_IN r0 = c.r[0]; r1 = c.r[1]; r4 = c.r[4]; r5 = c.r[5]; r15 = c.r[15]; t = c.t;\n"));
+        CHECK(!code.contains("    ;\n"));  // nops leave nothing behind
+    }
+    // With the callee as setjmp: resumable after the call (a longjmp back), the site armed with the
+    // stack pointer setjmp sees, and the site's return in the result.
+    if (cfg.functions().contains(B)) {
+        const LiftResult r = Lifter(cfg, B + 0x1C).lift(cfg.functions().at(B));
+        CHECK(r.ok);
+        CHECK(r.jump_sites == std::vector<uint32_t>{B + 8});
+        CHECK(r.code.contains("rt::JumpSite site_8c010008(0x8c010008u);"));
+        CHECK(r.code.contains("{ c.pr = 0x8c010008u; r1 = r4; site_8c010008.arm(r15); QILIN_OUT fn_8c01001c(c); "));
+        CHECK(r.code.contains("case 0x8c010008u: QILIN_IN goto L_8c010008;"));
+        CHECK(r.code.contains("if (u.site == &site_8c010008) { resume = 0x8c010008u; continue; }"));
+        CHECK(Lifter(cfg).lift(cfg.functions().at(B)).jump_sites.empty());
+    }
+    // A wait loop (KnownBuild::idle): its head waits for an interrupt instead of only polling; an
+    // address that isn't a loop's head is refused.
+    {
+        const BootFile wait = program({
+            /* 00 */ 0xE100,  // mov #0,r1
+            /* 02 */ 0x6042,  // mov.l @r4,r0      (the loop's head)
+            /* 04 */ 0x2008,  // tst r0,r0
+            /* 06 */ 0x89FC,  // bt 0x02
+            /* 08 */ 0x000B,  // rts
+            /* 0a */ 0x0009,
+        });
+        Cfg wcfg(wait);
+        wcfg.run();
+        CHECK(wcfg.functions().contains(B));
+        if (wcfg.functions().contains(B)) {
+            const uint32_t head[] = {B + 2}, not_head[] = {B + 4};
+            const LiftResult plain = Lifter(wcfg).lift(wcfg.functions().at(B));
+            CHECK(plain.ok && plain.code.contains("QILIN_POLL_IRQ(") && !plain.code.contains("QILIN_IDLE("));
+            const LiftResult idle = Lifter(wcfg, 0, head).lift(wcfg.functions().at(B));
+            CHECK(idle.ok && idle.code.contains("L_8c010002:\n    QILIN_TICK(0x8c010002u);\n    QILIN_IDLE("));
+            CHECK(!Lifter(wcfg, 0, not_head).lift(wcfg.functions().at(B)).ok);
+        }
+    }
+    // The compiler's switch becomes a switch on the target, and a tail call a call and return.
+    {
+        const BootFile sw = program({0x0009, 0x0009, 0x6043, 0xE103, 0x3012, 0x890B, 0x4000, 0x6103, 0xC701, 0x001D, 0x0023, 0x0009,
+                                     0x0006, 0x0008, 0x000C, 0xE001, 0x000B, 0x0009, 0xD301, 0x432B, 0x0009, 0x0000,
+                                     0x0034, 0x8C01, 0x0000, 0x0000, 0x000B, 0x0009});
+        Cfg c2(sw);
+        c2.run();
+        const LiftResult r = Lifter(c2).lift(c2.functions().at(B));
+        CHECK(r.ok);
+        CHECK(r.code.contains("{ const uint32_t target = 0x8c010018u + r0; switch (target) { "
+                              "case 0x8c01001eu: goto L_8c01001e; case 0x8c010020u: goto L_8c010020; "
+                              "case 0x8c010024u: goto L_8c010024; default: rt::bad_jump(0x8c010014u, target); } }"));
+        CHECK(r.code.contains("QILIN_OUT fn_8c010034(c); return;"));
+        CHECK(r.code.contains("if (t) goto L_8c010024;"));
+    }
+    // What the lifter refuses, with the reason.
+    {
+        const BootFile priv = program({0x001B, 0x000B, 0x0009});  // sleep
+        Cfg c4(priv);
+        c4.run();
+        const LiftResult p = Lifter(c4).lift(c4.functions().at(B));
+        CHECK(!p.ok && p.why == "privileged: sleep");
+    }
+    // A branch into a delay slot: bt to the slot of the bra below; the slot runs as part of the bra,
+    // and under its own label as an ordinary instruction followed by the next.
+    // bt 8c010006 ; nop ; bra 8c01000a ; add #1,r0 (slot) ; add #2,r0 ; rts ; nop
+    {
+        const BootFile into = program({0x8901, 0x0009, 0xA001, 0x7001, 0x7002, 0x000B, 0x0009});
+        Cfg c7(into);
+        c7.run();
+        const LiftResult r = Lifter(c7).lift(c7.functions().at(B));
+        CHECK(r.ok);
+        CHECK(r.code.contains("if (t) goto L_8c010006;"));
+        CHECK(r.code.contains("r0 += 0x00000001u; goto L_8c01000a;"));
+        CHECK(r.code.contains("L_8c010006:\n    QILIN_TICK(0x8c010006u);\n    r0 += 0x00000001u;\n    r0 += 0x00000002u;\nL_8c01000a:"));
+    }
+    // A pool word the code also writes through a mova pointer (hand-written exception code keeps r0
+    // there) is loaded from memory; an ordinary literal is a constant, and recorded as folded.
+    // mova L,r0 ; mov.l r1,@r0 ; mov.l L,r2 ; rts ; nop ; nop ; L: .long 0x56781234
+    {
+        const BootFile pool = program({0xC702, 0x2012, 0xD201, 0x000B, 0x0009, 0x0009, 0x1234, 0x5678});
+        Cfg c8(pool);
+        c8.run();
+        const LiftResult r = Lifter(c8).lift(c8.functions().at(B));
+        CHECK(r.ok && r.code.contains("QILIN_PC(0x8c010004u); r2 = rt::ld32(0x8c01000cu);") && r.folded.empty());
+        const BootFile plain = program({0xD201, 0x000B, 0x0009, 0x0009, 0x1234, 0x5678});  // mov.l L,r2 ; rts ; nop
+        Cfg c9(plain);
+        c9.run();
+        const LiftResult q = Lifter(c9).lift(c9.functions().at(B));
+        CHECK(q.ok && q.code.contains("r2 = 0x56781234u;") && q.folded.size() == 1 && q.folded[0].first == B + 8);
+    }
+    // A jump to the function's own code through its uncached alias (start-up does this to set up the
+    // cache) is a branch inside the function:
+    // mova L,r0 ; mov.l K,r1 ; or r0,r1 ; jmp @r1 ; nop ; K: .long 0xA0000000 ; L: add #1,r2 ; rts ; nop
+    {
+        const BootFile alias = program({0xC703, 0xD102, 0x210B, 0x412B, 0x0009, 0x0009, 0x0000, 0xA000,
+                                        0x7201, 0x000B, 0x0009});
+        Cfg c10(alias);
+        c10.run();
+        const Function& f = c10.functions().at(B);
+        CHECK(f.jumps.size() == 1 && f.jumps.at(B + 6) == B + 0x10 && f.tails.empty());
+        const LiftResult r = Lifter(c10).lift(f);
+        CHECK(r.ok && r.code.contains("goto L_8c010010;") && r.code.contains("L_8c010010:"));
+    }
+    // Privileged state: the interrupt mask the libraries set, and rte.
+    {
+        // stc sr,r0 ; or #0xF0,r0 ; ldc r0,sr ; stc r1_bank,r2 ; rts ; nop
+        const BootFile mask = program({0x0002, 0xCBF0, 0x400E, 0x0292, 0x000B, 0x0009});
+        Cfg c5(mask);
+        c5.run();
+        const LiftResult m = Lifter(c5).lift(c5.functions().at(B));
+        CHECK(m.ok);
+        CHECK(m.code.contains("r0 = rt::get_sr(c, t);"));
+        CHECK(m.code.contains("{ const uint32_t v = r0; QILIN_OUT rt::set_sr(c, v, 0x8c010004u); QILIN_IN }"));
+        CHECK(m.code.contains("r2 = c.rbank[1];"));
+        const BootFile rte = program({0x002B, 0x0009});  // rte ; nop
+        Cfg c6(rte);
+        c6.run();
+        const LiftResult e = Lifter(c6).lift(c6.functions().at(B));
+        CHECK(e.ok && e.code.contains("const uint32_t ret = c.spc; QILIN_OUT rt::set_sr(c, c.ssr, 0x8c010000u); QILIN_IN"));
+    }
+
+    // ---- the guest address space: main RAM at all sixteen of its addresses ----
+    {
+        rt::GuestMemory memory;
+        CHECK(memory.ok());
+        if (memory.ok()) {
+            uint8_t* const g = memory.base();
+            CHECK(memory.ram() == g + 0x8C000000u);
+            const uint32_t word = 0x12345678u;
+            std::memcpy(g + 0x8C010000u, &word, 4);  // cached
+            // The compiler can't know two addresses are one byte: without a barrier it may read the
+            // aliases before the write (GCC does on ARM64).
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+            bool same = true;
+            for (unsigned i = 0; i < rt::GuestMemory::kRamViews; ++i) {
+                uint32_t v = 0;
+                std::memcpy(&v, g + rt::GuestMemory::ram_view(i) + 0x10000u, 4);
+                same = same && v == word;
+            }
+            CHECK(same);
+            g[0xAD010004u] = 0xAB;  // through the uncached mirror
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+            CHECK(g[0x8C010004u] == 0xAB && g[0x0F010004u] == 0xAB);
+            CHECK(rt::GuestMemory::ram_view(0) == 0x0C000000u && rt::GuestMemory::ram_view(15) == 0xCF000000u);
+            // Through the access helpers, constant addresses in different views need no barrier: they
+            // are folded to one view when compiled.
+            uint8_t* const saved = rt::g_mem;
+            rt::g_mem = g;
+            rt::st32(0x8C020000u, 0x11111111u);
+            rt::st32(0xAC020000u, 0x22222222u);
+            const uint32_t through_mirror = rt::ld32(0x0F020000u);
+            rt::st8(0xAD020001u, 0x33);
+            const uint32_t cached = rt::ld32(0x8C020000u);
+            rt::g_mem = saved;
+            CHECK(through_mirror == 0x22222222u && cached == 0x22223322u);
+            CHECK(rt::view(0x8C020000u) == 0x8C020000u);
+        }
+    }
+
+    // ---- fibers: two stacks passing control back and forth, with an exception on one ----
+    {
+        struct Ping {
+            rt::Fiber* main = nullptr;
+            rt::Fiber* other = nullptr;
+            std::vector<int> log;
+        } ping;
+        ping.main = &rt::Fiber::current();
+        rt::Fiber other(
+            [](void* p) {
+                auto* state = static_cast<Ping*>(p);
+                for (int i = 0;; ++i) {
+                    try {
+                        if (i == 1) throw i;  // caught on this fiber's own stack
+                        state->log.push_back(10 + i);
+                    } catch (int k) {
+                        state->log.push_back(100 + k);
+                    }
+                    state->main->switch_to();
+                }
+            },
+            &ping, 64u << 10);
+        ping.other = &other;
+        CHECK(other.ok());
+        for (int i = 0; i < 3; ++i) {
+            ping.log.push_back(i);
+            other.switch_to();
+        }
+        CHECK((ping.log == std::vector<int>{0, 10, 1, 101, 2, 12}));
+        CHECK(&rt::Fiber::current() == ping.main);
+    }
+
+    // ---- the helpers generated code calls ----
+    // FPSCR.RM: 1 + 0.75 ulp rounds up to nearest, down toward zero; RM 2 is reserved and stops.
+    {
+        // Operands from memory, as in lifted code (constants could be folded at compile time).
+        volatile uint32_t one = 0x3F800000u, part = 0x33C00000u;
+        uint32_t fpscr = 0x00040000u;
+        CHECK(rt::fadd(one, part) == 0x3F800001u);
+        rt::lds_fpscr(fpscr, 0x00040001u, 0);
+        CHECK(fpscr == 0x00040001u && rt::fadd(one, part) == 0x3F800000u);
+        CHECK(rt::fmul(one, part) == 0x33C00000u && rt::fdiv(one, 0x40400000u) == 0x3EAAAAAAu);  // 1/3 truncated
+        rt::lds_fpscr(fpscr, 0x00040000u, 0);
+        CHECK(rt::fadd(one, part) == 0x3F800001u && rt::fdiv(one, 0x40400000u) == 0x3EAAAAABu);
+        bool stopped = false;
+        try {
+            rt::lds_fpscr(fpscr, 0x00040002u, 0x8c010000u);
+        } catch (const rt::Stop& stop) {
+            stopped = stop.kind == rt::Stop::Unsupported;
+        }
+        CHECK(stopped && fpscr == 0x00040000u);
+    }
+    {
+        rt::Context c;
+        c.t = 1, c.q = 1;
+        CHECK(rt::get_sr(c, c.t) == 0x400001F1u);
+        for (uint32_t i = 0; i < 8; ++i) c.r[i] = i, c.rbank[i] = 100 + i;
+        rt::set_sr(c, 0x600000F2u, 0);  // RB = 1: the banks swap; T, S, Q, M from the value
+        CHECK(c.r[3] == 103 && c.rbank[3] == 3 && c.t == 0 && c.s == 1 && c.q == 0 && c.sr == 0x600000F0u);
+        rt::set_sr(c, 0x400000F0u, 0);
+        CHECK(c.r[3] == 3 && c.rbank[3] == 103);
+        bool stopped = false;
+        try {
+            rt::set_sr(c, 0x000000F0u, 0x8c010000u);  // user mode
+        } catch (const rt::Stop& stop) {
+            stopped = stop.kind == rt::Stop::Unsupported && stop.value == 0xF0u;
+        }
+        CHECK(stopped);
+    }
+    uint32_t t = 1;
+    CHECK(rt::addc(0xFFFFFFFFu, 0, t) == 0 && t == 1);
+    CHECK(rt::addc(1, 2, t) == 4 && t == 0);
+    CHECK(rt::subc(0, 0, t) == 0 && t == 0);
+    t = 1;
+    CHECK(rt::subc(0, 0, t) == 0xFFFFFFFFu && t == 1);
+    CHECK(rt::subc(5, 3, t) == 1 && t == 0);
+    CHECK(rt::addv(0x7FFFFFFFu, 1, t) == 0x80000000u && t == 1);
+    CHECK(rt::addv(1, 1, t) == 2 && t == 0);
+    CHECK(rt::subv(0x80000000u, 1, t) == 0x7FFFFFFFu && t == 1);
+    CHECK(rt::subv(3, 5, t) == 0xFFFFFFFEu && t == 0);
+    CHECK(rt::cmp_str(0x11223344u, 0x55663377u) == 1 && rt::cmp_str(0x11223344u, 0x44332211u) == 0);
+    CHECK(rt::shad(0x80000000u, 0xFFFFFFFFu) == 0xC0000000u);   // right by 1, arithmetic
+    CHECK(rt::shad(0x80000000u, 0xFFFFFFE0u) == 0xFFFFFFFFu);   // right by 32: all sign
+    CHECK(rt::shad(1, 4) == 16 && rt::shad(1, 36) == 16);       // left by the low five bits
+    CHECK(rt::shld(0x80000000u, 0xFFFFFFFFu) == 0x40000000u);
+    CHECK(rt::shld(0x80000000u, 0xFFFFFFE0u) == 0);
+    // div1: the manual's 32 / 16 unsigned division (shll16 ; div0u ; 16 x div1 ; rotcl ; extu.w).
+    const auto divide = [](uint32_t dividend, uint32_t divisor) {
+        rt::Context c;
+        uint32_t tt = 0, rn = dividend;
+        const uint32_t rm = divisor << 16;
+        for (int i = 0; i < 16; ++i) rn = rt::div1(c, rn, rm, tt);
+        return (rn << 1 | tt) & 0xFFFFu;
+    };
+    CHECK(divide(1000, 7) == 142 && divide(0, 5) == 0 && divide(65535, 1) == 65535 && divide(0x12345678u, 0x4321u) == 0x12345678u / 0x4321u);
+    // mac.l saturates to 48 bits when S is set; mac.w saturates MACL.
+    {
+        rt::Context c;
+        c.mach = 0x00007FFFu, c.macl = 0xFFFFFFFFu;
+        rt::mac_l(c, 2, 3);
+        CHECK(c.mach == 0x00008000u && c.macl == 5);
+        c.mach = 0x00007FFFu, c.macl = 0xFFFFFFFFu, c.s = 1;
+        rt::mac_l(c, 2, 3);
+        CHECK(c.mach == 0x00007FFFu && c.macl == 0xFFFFFFFFu);
+        c = {};
+        c.s = 1, c.macl = 0x7FFFFFFFu;
+        rt::mac_w(c, 2, 3);
+        CHECK(c.macl == 0x7FFFFFFFu && c.mach == 1);
+        c = {};
+        c.macl = 0xFFFFFFFFu;
+        rt::mac_w(c, 0xFFFFu, 1);  // -1 * 1 added to 0x00000000_FFFFFFFF
+        CHECK(c.macl == 0xFFFFFFFEu && c.mach == 0);
+    }
+}
+
+// ---------------------------------------------------------------- floating point
+
+void test_floating_point() {
+    using namespace qilin::rt;
+    const auto bits = [](float f) { return std::bit_cast<uint32_t>(f); };
+    // DN = 1: denormalised inputs are zero, and so are denormalised results.
+    CHECK(fadd(0x00800000u, 0x00000001u) == 0x00800000u);
+    CHECK(fadd(0x80000001u, 0x00000000u) == 0x00000000u);  // -0 + +0
+    CHECK(fsub(0x00800001u, 0x00800000u) == 0);            // 2^-149: denormal
+    CHECK(fmul(0x00000001u, bits(1073741824.0f)) == 0);   // denormal * 2^30: the input is zero
+    CHECK(fcmp_eq(0x00000001u, 0x80000000u) == 1);          // a denormal equals zero
+    // Any NaN result is the default NaN.
+    CHECK(fadd(0x7F800000u, 0xFF800000u) == kDefaultNan);
+    CHECK(fadd(0x7FC12345u, bits(1.0f)) == kDefaultNan);
+    CHECK(fsqrt(bits(-1.0f)) == kDefaultNan);
+    CHECK(fdiv(bits(1.0f), 0) == 0x7F800000u);
+    CHECK(dadd(0x7FF0000000000000ull, 0xFFF0000000000000ull) == kDefaultNan64);
+    CHECK(fcmp_gt(0x7FC00000u, bits(1.0f)) == 0);
+    // fmac rounds once: (1 + 2^-23)^2 - (1 + 2^-22) = 2^-46.
+    CHECK(fmac(0x3F800001u, 0x3F800001u, 0xBF800002u) == 0x28800000u);
+    // Conversions.
+    CHECK(float_s(0x7FFFFFFFu) == 0x4F000000u);
+    CHECK(ftrc_s(bits(-2.7f)) == 0xFFFFFFFEu && ftrc_s(bits(3e9f)) == 0x7FFFFFFFu);
+    CHECK(ftrc_s(bits(-3e9f)) == 0x80000000u && ftrc_s(0x7FC00000u) == 0x7FFFFFFFu && ftrc_s(0xFFC00000u) == 0x7FFFFFFFu);
+    CHECK(fcnvds(std::bit_cast<uint64_t>(1.0 / 3.0)) == 0x3EAAAAABu);
+    // A per-picture step (KnownBuild::frame_steps): trunc as ftrc at the game's rate; drawn twice as
+    // often, trunc(2x) shared out, 16 then 17 for the race clock's 1000 / 60 (the game's 33); at
+    // 144 a second, 33 for every 4.8 pictures.
+    g_frame_share = 1.0;
+    CHECK(frame_step(0, bits(1000.0f / 30.0f)) == 33u && frame_step(0, bits(-2.7f)) == 0xFFFFFFFEu);
+    g_frame_share = 0.5;
+    {
+        const uint32_t ms = bits(1000.0f / 60.0f);
+        const uint32_t a = frame_step(1, ms), b = frame_step(1, ms), c = frame_step(1, ms), d = frame_step(1, ms);
+        CHECK(a == 16u && b == 17u && c == 16u && d == 17u);
+        CHECK(frame_step(2, ms) == 16u);  // each step its own turn
+        CHECK(frame_step(3, bits(-1000.0f / 60.0f)) + frame_step(3, bits(-1000.0f / 60.0f)) == static_cast<uint32_t>(-33));
+    }
+    g_frame_share = 30.0 / 144.0;
+    {
+        uint32_t sum = 0;
+        for (int i = 0; i < 24; ++i) sum += frame_step(4, bits(1000.0f / 144.0f));  // 24 pictures: 5 of the game's
+        CHECK(sum == 165u);
+    }
+    g_frame_share = 1.0;
+    CHECK(fcnvsd(bits(0.5f)) == std::bit_cast<uint64_t>(0.5));
+    CHECK(float_d(0x80000000u) == std::bit_cast<uint64_t>(-2147483648.0));
+    // Double registers: DRn is FRn (high) and FRn+1.
+    uint32_t bank[16] = {};
+    set64(bank, 2, std::bit_cast<uint64_t>(1.5));
+    CHECK(bank[2] == 0x3FF80000u && bank[3] == 0 && get64(bank, 2) == std::bit_cast<uint64_t>(1.5));
+    // A 64-bit fmov puts the even register at the lower address (the hardware's order).
+    {
+        // 64 bytes standing for RAM at 0x8C000000 (the access helpers take RAM's addresses only).
+        std::vector<uint8_t> memory(64, 0);
+        uint8_t* const saved = g_mem;
+        g_mem = memory.data() - 0x8C000000u;
+        bank[4] = 0x11111111u, bank[5] = 0x22222222u;
+        st_pair(0x8C000008u, bank, 4);
+        CHECK(ld32(0x8C000008u) == 0x11111111u && ld32(0x8C00000Cu) == 0x22222222u);
+        // The compiler's double constants are laid out that way: 0.301 as 3FD34395 810624DD.
+        st32(0x8C000010u, 0x3FD34395u), st32(0x8C000014u, 0x810624DDu);
+        ld_pair(0x8C000010u, bank, 6);
+        CHECK(f64(get64(bank, 6)) == 0.301);
+        g_mem = saved;
+    }
+    // fipr, ftrv, fsrra, fsca.
+    for (unsigned i = 0; i < 8; ++i) bank[i] = bits(float(i + 1));
+    CHECK(fipr(bank, 0, 4) == bits(70.0f));
+    uint32_t matrix[16] = {};
+    for (unsigned i = 0; i < 4; ++i) matrix[5 * i] = bits(1.0f);
+    ftrv(matrix, bank, 4);
+    CHECK(bank[4] == bits(5.0f) && bank[7] == bits(8.0f));
+    // The four products are summed in double and rounded once (Toy Commander's model, measured against
+    // Flycast), not rounded to single after each multiply and add: 1 + 2^-24 + 2^-24 is the next single
+    // after 1 (in single steps each addend is a tie, rounded back to 1), and 2^30 + 1 - 2^30 is 1 (not 0).
+    {
+        uint32_t v[8] = {bits(1.0f), bits(0x1p-24f), bits(0x1p-24f), 0, bits(1.0f), bits(1.0f), bits(1.0f), 0};
+        CHECK(fipr(v, 0, 4) == 0x3F800001u);
+        v[0] = bits(0x1p30f), v[1] = bits(1.0f), v[2] = bits(-0x1p30f);
+        CHECK(fipr(v, 0, 4) == bits(1.0f));
+        // A denormal operand is zero (DN = 1), a NaN gives the default NaN, and ftrv's elements are fipr's.
+        v[0] = 0x00000001u, v[1] = 0, v[2] = 0;
+        CHECK(fipr(v, 0, 4) == 0);
+        v[0] = 0x7FC12345u;
+        CHECK(fipr(v, 0, 4) == kDefaultNan);
+        uint32_t m[16] = {}, w[4] = {bits(1.0f), bits(1.0f), bits(1.0f), 0};
+        m[1] = bits(0x1p30f), m[5] = bits(1.0f), m[9] = bits(-0x1p30f);  // row 1
+        m[0] = bits(2.0f), m[10] = bits(3.0f), m[15] = bits(1.0f);        // rows 0, 2 and 3
+        ftrv(m, w, 0);
+        CHECK(w[0] == bits(2.0f) && w[1] == bits(1.0f) && w[2] == bits(3.0f) && w[3] == 0);
+    }
+    CHECK(fsrra(bits(4.0f)) == bits(0.5f));
+    fsca(0, bank, 0);
+    CHECK(bank[0] == 0 && bank[1] == bits(1.0f));
+    fsca(0x4000, bank, 0);  // a quarter turn
+    CHECK(bank[0] == bits(1.0f) && bank[1] == 0);
+    fsca(0x2000, bank, 0);  // an eighth
+    CHECK(bank[0] == 0x3F3504F3u && bank[1] == 0x3F3504F3u);
+    fsca(0x1C000, bank, 0);  // three quarters (bits above 16 ignored)
+    CHECK(bank[0] == bits(-1.0f) && bank[1] == 0);
+    // Loading FPSCR: no exception enables (round to zero is tested with the helpers).
+    uint32_t fpscr = 0;
+    lds_fpscr(fpscr, 0x00040000u, 0);
+    CHECK(fpscr == 0x00040000u);
+    bool stopped = false;
+    try {
+        lds_fpscr(fpscr, 0x00040C00u, 0x8C010000u);  // invalid-operation and division-by-zero enables
+    } catch (const Stop& stop) {
+        stopped = stop.kind == Stop::Unsupported && stop.value == 0x00040C00u;
+    }
+    CHECK(stopped && fpscr == 0x00040000u);
+}
+
+void test_lifter_floating_point() {
+    const auto lift = [](std::initializer_list<unsigned> words) {
+        const BootFile image = program(words);
+        Cfg cfg(image);
+        cfg.run();
+        return Lifter(cfg).lift(cfg.functions().at(0x8C010000u));
+    };
+    // Single precision in the entry mode.
+    const LiftResult single = lift({0xF210, 0xF225, 0x000B, 0x0009});  // fadd fr1,fr2 ; fcmp/gt fr2,fr2 ; rts ; nop
+    CHECK(single.ok && single.code.contains("c.fr[0][2] = rt::fadd(c.fr[0][2], c.fr[0][1]);"));
+    CHECK(single.code.contains("t = rt::fcmp_gt(c.fr[0][2], c.fr[0][2]);"));
+    // The compiler's change to double precision and back.
+    const LiftResult dbl = lift({0x006A, 0xD105, 0x201B, 0x406A, 0xF420, 0x006A, 0xD103, 0x2019, 0x406A, 0xF210,
+                                 0x000B, 0x0009, 0x0000, 0x0008, 0xFFFF, 0xFFF7});
+    CHECK(dbl.ok);
+    CHECK(dbl.code.contains("rt::set64(c.fr[0], 4, rt::dadd(rt::get64(c.fr[0], 4), rt::get64(c.fr[0], 2)));"));
+    CHECK(dbl.code.contains("rt::lds_fpscr(c.fpscr, r0, 0x8c010006u);"));
+    CHECK(dbl.code.contains("c.fr[0][2] = rt::fadd(c.fr[0][2], c.fr[0][1]);"));
+    // fschg: 64-bit moves, DR for an even register and XD for an odd one.
+    // fschg ; fmov dr2,xd4 ; fmov @r4,dr6 ; fmov xd2,@-r15 ; fschg ; rts ; nop
+    const LiftResult pairs = lift({0xF3FD, 0xF52C, 0xF648, 0xFF3B, 0xF3FD, 0x000B, 0x0009});
+    CHECK(pairs.ok);
+    CHECK(pairs.code.contains("c.fpscr ^= rt::kFpscrSz;"));
+    CHECK(pairs.code.contains("{ const uint32_t hi = c.fr[0][2], lo = c.fr[0][3]; c.fr[1][4] = hi; c.fr[1][5] = lo; }"));
+    CHECK(pairs.code.contains("rt::ld_pair(r4, c.fr[0], 6);"));
+    CHECK(pairs.code.contains("rt::st_pair(r15 - 8, c.fr[1], 2); r15 -= 8;"));
+    // frchg: the banks swap. frchg ; fmov fr1,fr0 ; frchg ; rts ; nop
+    const LiftResult banks = lift({0xFBFD, 0xF01C, 0xFBFD, 0x000B, 0x0009});
+    CHECK(banks.ok && banks.code.contains("c.fr[1][0] = c.fr[1][1];") && banks.code.contains("c.fpscr ^= rt::kFpscrFr;"));
+    // fipr, ftrv, fsca, fmac.
+    const LiftResult vector = lift({0xF4ED, 0xF9FD, 0xF2FD, 0xF21E, 0x000B, 0x0009});
+    CHECK(vector.ok);
+    CHECK(vector.code.contains("c.fr[0][7] = rt::fipr(c.fr[0], 0, 4);"));
+    CHECK(vector.code.contains("rt::ftrv(c.fr[1], c.fr[0], 8);"));
+    CHECK(vector.code.contains("rt::fsca(c.fpul, c.fr[0], 2);"));
+    CHECK(vector.code.contains("c.fr[0][2] = rt::fmac(c.fr[0][0], c.fr[0][1], c.fr[0][2]);"));
+    // A mode the analysis can't prove: the mode is read at run time. lds r4,fpscr ; fadd fr1,fr2 ; rts ; nop
+    const LiftResult unknown = lift({0x446A, 0xF210, 0x000B, 0x0009});
+    CHECK(unknown.ok);
+    CHECK(unknown.code.contains("switch (c.fpscr >> 19 & 5u) { case 0u: { c.fr[0][2] = rt::fadd(c.fr[0][2], c.fr[0][1]); } break; "));
+    CHECK(unknown.code.contains("case 5u: { "));  // double precision, bank 1
+    CHECK(unknown.dynamic && !unknown.keeps_mode);
+    // Returning in another mode is no longer a refusal: fschg ; rts ; nop is lifted as it is, and
+    // marked for indirect callers to check.
+    const LiftResult leak = lift({0xF3FD, 0x000B, 0x0009});
+    CHECK(leak.ok && !leak.dynamic && !leak.keeps_mode && !leak.code.contains("expect_fp_mode"));
+    {
+        bool stopped = false;
+        try {
+            rt::expect_fp_mode(rt::kFpscrSz, 0, 0x8c010002u);
+        } catch (const rt::Stop& stop) {
+            stopped = stop.kind == rt::Stop::Unsupported;
+        }
+        CHECK(stopped);
+        rt::expect_fp_mode(rt::kFpscrSz | 0x40000u, 2, 0);  // SZ alone is mode 2: no stop
+    }
+}
+
+// ---------------------------------------------------------------- GD-ROM
+
+// A synthetic GD-ROM's high-density area, as 2048-byte sectors from sector
+// 45000: IP.BIN, an ISO 9660 file system with a directory and three files.
+// The boot file sits in a second data track after an audio track, as on
+// discs with CD audio.
+struct SyntheticDisc {
+    static constexpr uint32_t kTrack3Sectors = 40;   // 45000-45039
+    static constexpr uint32_t kTrack4Sectors = 10;   // 45040-45049, audio
+    static constexpr uint32_t kTrack5Sectors = 20;   // 45050-45069
+    static constexpr uint32_t kRoot = 45020, kSub = 45021, kReadme = 45022, kDeep = 45023, kBoot = 45055;
+
+    std::vector<uint8_t> boot = pattern(5000);       // spans three sectors
+    std::vector<uint8_t> readme = {'h', 'e', 'l', 'l', 'o'};
+    std::vector<uint8_t> deep = pattern(2048);
+    std::vector<uint8_t> area = std::vector<uint8_t>(size_t(70) * 2048, 0);
+
+    uint8_t* at(uint32_t sector) { return area.data() + size_t(sector - 45000) * 2048; }
+
+    static void both32(uint8_t* p, uint32_t v) {
+        for (int i = 0; i < 4; ++i) p[i] = p[7 - i] = static_cast<uint8_t>(v >> (8 * i));
+    }
+
+    // Appends a directory record at `p`; returns its length.
+    static size_t record(uint8_t* p, std::string_view name, uint32_t sector, uint32_t size, bool directory) {
+        const size_t length = (33 + name.size() + 1) & ~size_t(1);
+        p[0] = static_cast<uint8_t>(length);
+        both32(p + 2, sector);
+        both32(p + 10, size);
+        p[25] = directory ? 2 : 0;
+        p[32] = static_cast<uint8_t>(name.size());
+        std::memcpy(p + 33, name.data(), name.size());
+        return length;
+    }
+
+    SyntheticDisc() {
+        const std::vector<uint8_t> ip = synthetic_ip_bin();
+        std::memcpy(at(45000), ip.data(), ip.size());
+        uint8_t* pvd = at(45016);
+        pvd[0] = 1;
+        std::memcpy(pvd + 1, "CD001", 5);
+        pvd[128] = 0x00, pvd[129] = 0x08;  // logical block size 2048, little-endian half
+        record(pvd + 156, std::string_view("\0", 1), kRoot, 2048, true);
+
+        uint8_t* root = at(kRoot);
+        size_t pos = record(root, std::string_view("\0", 1), kRoot, 2048, true);
+        pos += record(root + pos, std::string_view("\1", 1), kRoot, 2048, true);
+        pos += record(root + pos, "1ST_READ.BIN;1", kBoot, static_cast<uint32_t>(boot.size()), false);
+        pos += record(root + pos, "README.;1", kReadme, static_cast<uint32_t>(readme.size()), false);
+        record(root + pos, "DATA", kSub, 2048, true);
+
+        uint8_t* sub = at(kSub);
+        pos = record(sub, std::string_view("\0", 1), kSub, 2048, true);
+        pos += record(sub + pos, std::string_view("\1", 1), kRoot, 2048, true);
+        record(sub + pos, "DEEP.DAT;1", kDeep, static_cast<uint32_t>(deep.size()), false);
+
+        std::memcpy(at(kReadme), readme.data(), readme.size());
+        std::memcpy(at(kDeep), deep.data(), deep.size());
+        std::memcpy(at(kBoot), boot.data(), boot.size());
+    }
+};
+
+uint8_t to_bcd(uint32_t v) { return static_cast<uint8_t>((v / 10) << 4 | v % 10); }
+
+// `sectors` sectors of user data starting at `first`, as a raw Mode 1 track.
+std::vector<uint8_t> raw_track(const uint8_t* data, uint32_t first, uint32_t sectors) {
+    std::vector<uint8_t> raw(size_t(sectors) * 2352, 0);
+    for (uint32_t i = 0; i < sectors; ++i) {
+        uint8_t* s = raw.data() + size_t(i) * 2352;
+        std::memset(s + 1, 0xFF, 10);
+        const uint32_t address = first + i + 150;
+        s[12] = to_bcd(address / 75 / 60), s[13] = to_bcd(address / 75 % 60), s[14] = to_bcd(address % 75);
+        s[15] = 1;
+        if (data) std::memcpy(s + 16, data + size_t(i) * 2048, 2048);
+    }
+    return raw;
+}
+
+void write_file(const std::filesystem::path& p, std::span<const uint8_t> bytes) {
+    std::ofstream f(p, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    CHECK(f.good());
+}
+
+void write_file(const std::filesystem::path& p, std::string_view text) {
+    write_file(p, std::span(reinterpret_cast<const uint8_t*>(text.data()), text.size()));
+}
+
+constexpr std::string_view kCue =
+    "REM SINGLE-DENSITY AREA\r\n"
+    "FILE \"disc (Track 1).bin\" BINARY\r\n  TRACK 01 MODE1/2352\r\n    INDEX 01 00:00:00\r\n"
+    "FILE \"disc (Track 2).bin\" BINARY\r\n  TRACK 02 AUDIO\r\n    INDEX 00 00:00:00\r\n    INDEX 01 00:02:00\r\n"
+    "REM HIGH-DENSITY AREA\r\n"
+    "FILE \"disc (Track 3).bin\" BINARY\r\n  TRACK 03 MODE1/2352\r\n    INDEX 01 00:00:00\r\n"
+    "FILE \"disc (Track 4).bin\" BINARY\r\n  TRACK 04 AUDIO\r\n    INDEX 00 00:00:00\r\n    INDEX 01 00:02:00\r\n"
+    "FILE \"disc (Track 5).bin\" BINARY\r\n  TRACK 05 MODE1/2352\r\n    INDEX 00 00:00:00\r\n    INDEX 01 00:03:00\r\n";
+
+void check_disc_contents(const GdRom& disc, const SyntheticDisc& s) {
+    const auto ip_bin = disc.system_area();
+    CHECK(ip_bin.has_value());
+    if (ip_bin) {
+        CHECK(ip_bin->size() == kIpBinSize);
+        const auto ip = IpBin::parse(*ip_bin);
+        CHECK(ip && ip->boot_file == "1ST_READ.BIN");
+    }
+    const auto files = disc.files();
+    CHECK(files.has_value());
+    if (!files) {
+        std::println(stderr, "  {}", files.error());
+        return;
+    }
+    CHECK(files->size() == 3);
+    if (files->size() != 3) return;
+    CHECK((*files)[0].path == "1ST_READ.BIN" && (*files)[0].sector == SyntheticDisc::kBoot);
+    CHECK((*files)[1].path == "DATA/DEEP.DAT" && (*files)[1].size == 2048);
+    CHECK((*files)[2].path == "README" && (*files)[2].size == 5);
+    CHECK(disc.read_file((*files)[0]) == s.boot);
+    CHECK(disc.read_file((*files)[1]) == s.deep);
+    CHECK(disc.read_file((*files)[2]) == s.readme);
+}
+
+void test_gdrom() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "qilin_wheeler_tests";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    SyntheticDisc s;
+    const uint8_t* t3 = s.at(45000);
+    const uint8_t* t5 = s.at(45050);
+
+    // ---- Redump CUE, raw sectors ----
+    write_file(dir / "disc (Track 1).bin", raw_track(nullptr, 0, 4));
+    write_file(dir / "disc (Track 2).bin", std::vector<uint8_t>(size_t(6) * 2352, 0x11));
+    write_file(dir / "disc (Track 3).bin", raw_track(t3, 45000, SyntheticDisc::kTrack3Sectors));
+    write_file(dir / "disc (Track 4).bin", std::vector<uint8_t>(size_t(SyntheticDisc::kTrack4Sectors) * 2352, 0x22));
+    write_file(dir / "disc (Track 5).bin", raw_track(t5, 45050, SyntheticDisc::kTrack5Sectors));
+    write_file(dir / "disc.cue", kCue);
+    {
+        const auto disc = GdRom::open(dir / "disc.cue");
+        CHECK(disc.has_value());
+        if (disc) {
+            CHECK(disc->tracks.size() == 5);
+            CHECK(disc->tracks[0].start == 0 && disc->tracks[1].start == 4 && !disc->tracks[1].data);
+            CHECK(disc->tracks[2].start == 45000 && disc->tracks[2].high_density && disc->tracks[2].data);
+            CHECK(disc->tracks[3].start == 45040 && !disc->tracks[3].data);
+            CHECK(disc->tracks[4].start == 45050 && disc->tracks[4].sectors == 20);
+            check_disc_contents(*disc, s);
+            const auto files = disc->files();
+            if (files) CHECK(to_json(*disc, *IpBin::parse(*disc->system_area()), *files).contains("\"track\": 5"));
+            // Reads outside data tracks fail, with the reason.
+            std::vector<uint8_t> one(2048);
+            CHECK(!disc->read(45045, 1, one));   // audio
+            CHECK(!disc->read(45070, 1, one));   // past the end
+            CHECK(!disc->read(44999, 1, one));   // between the areas
+            std::vector<uint8_t> across(size_t(2) * 2048);
+            CHECK(!disc->read(45039, 2, across));  // runs into the audio track
+            CHECK(disc->read(45038, 2, across).has_value());
+        }
+    }
+
+    // ---- the same disc as a GDI with cooked data tracks ----
+    write_file(dir / "track03.iso", std::span(t3, size_t(SyntheticDisc::kTrack3Sectors) * 2048));
+    write_file(dir / "track05.iso", std::span(t5, size_t(SyntheticDisc::kTrack5Sectors) * 2048));
+    write_file(dir / "disc.gdi", "5\n"
+                                 "1 0 4 2352 \"disc (Track 1).bin\" 0\n"
+                                 "2 4 0 2352 \"disc (Track 2).bin\" 0\n"
+                                 "3 45000 4 2048 track03.iso 0\n"
+                                 "4 45040 0 2352 \"disc (Track 4).bin\" 0\n"
+                                 "5 45050 4 2048 track05.iso 0\n");
+    {
+        const auto disc = GdRom::open(dir / "disc.gdi");
+        CHECK(disc.has_value());
+        if (disc) {
+            CHECK(disc->tracks.size() == 5 && disc->tracks[4].start == 45050 && disc->tracks[4].sector_size == 2048);
+            check_disc_contents(*disc, s);
+        }
+        else std::println(stderr, "  {}", disc.error());
+    }
+
+    // ---- images that must be refused ----
+    const auto refused = [&](std::string_view name, std::string_view text) {
+        write_file(dir / name, text);
+        return !GdRom::open(dir / name).has_value();
+    };
+    std::string cue(kCue);
+    const auto without = [&](std::string_view part) {
+        std::string c = cue;
+        const size_t at = c.find(part);
+        CHECK(at != std::string::npos);
+        if (at != std::string::npos) c.erase(at, part.size());
+        return c;
+    };
+    cue = without("REM SINGLE-DENSITY AREA\r\n");
+    CHECK(refused("no-remarks.cue", without("REM HIGH-DENSITY AREA\r\n")));
+    cue = kCue;
+    CHECK(refused("no-hd.cue", without("REM HIGH-DENSITY AREA\r\n")));
+    CHECK(refused("missing-file.cue", "REM SINGLE-DENSITY AREA\nFILE \"nope.bin\" BINARY\n  TRACK 01 MODE1/2352\n"));
+    CHECK(refused("junk.cue", std::string(kCue) + "SONGWRITER \"x\"\n"));
+    CHECK(refused("short.gdi", "3\n1 0 4 2352 \"disc (Track 1).bin\" 0\n"));
+    CHECK(refused("two-tracks.gdi", "2\n1 0 4 2352 \"disc (Track 1).bin\" 0\n2 4 0 2352 \"disc (Track 2).bin\" 0\n"));
+    CHECK(!GdRom::open(dir / "disc.iso").has_value());
+    CHECK(!GdRom::open(dir / "absent.cue").has_value());
+
+    // A track file that isn't whole sectors.
+    {
+        std::vector<uint8_t> t1 = raw_track(nullptr, 0, 4);
+        t1.pop_back();
+        write_file(dir / "disc (Track 1).bin", t1);
+        CHECK(!GdRom::open(dir / "disc.cue").has_value());
+        write_file(dir / "disc (Track 1).bin", raw_track(nullptr, 0, 4));
+    }
+    // A raw sector whose header says it belongs elsewhere: the layout is wrong, so stop.
+    {
+        write_file(dir / "disc (Track 5).bin", raw_track(t5, 45051, SyntheticDisc::kTrack5Sectors));
+        const auto disc = GdRom::open(dir / "disc.cue");
+        CHECK(disc.has_value());
+        if (disc) {
+            const auto files = disc->files();
+            CHECK(files.has_value());
+            if (files) CHECK(!disc->read_file((*files)[0]).has_value());
+        }
+        // ... or that isn't Mode 1.
+        std::vector<uint8_t> t5raw = raw_track(t5, 45050, SyntheticDisc::kTrack5Sectors);
+        t5raw[size_t(5) * 2352 + 15] = 2;
+        write_file(dir / "disc (Track 5).bin", t5raw);
+        const auto disc2 = GdRom::open(dir / "disc.cue");
+        if (disc2) {
+            const auto files = disc2->files();
+            if (files) CHECK(!disc2->read_file((*files)[0]).has_value());
+        }
+    }
+    // A file name that would escape the output folder when extracted.
+    {
+        SyntheticDisc evil;
+        uint8_t* sub = evil.at(SyntheticDisc::kSub);
+        std::memset(sub, 0, 2048);
+        SyntheticDisc::record(sub, "../X.DAT;1", SyntheticDisc::kDeep, 2048, false);
+        write_file(dir / "disc (Track 3).bin", raw_track(evil.at(45000), 45000, SyntheticDisc::kTrack3Sectors));
+        const auto disc = GdRom::open(dir / "disc.cue");
+        CHECK(disc.has_value());
+        if (disc) CHECK(!disc->files().has_value());
+    }
+    fs::remove_all(dir);
+}
+
+// The launcher's identify contract (identify.hpp; tools/player-kit/launcher/ADOPTING.md):
+// the supported disc, another build, an unknown version, a disc without the
+// program, and inputs that can't be read; and .chd images libchdr refuses.
+void test_identify() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "qilin_wheeler_identify";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    SyntheticDisc s;
+    const auto write_disc = [&](uint32_t track5_at) {
+        write_file(dir / "disc (Track 1).bin", raw_track(nullptr, 0, 4));
+        write_file(dir / "disc (Track 2).bin", std::vector<uint8_t>(size_t(6) * 2352, 0x11));
+        write_file(dir / "disc (Track 3).bin", raw_track(s.at(45000), 45000, SyntheticDisc::kTrack3Sectors));
+        write_file(dir / "disc (Track 4).bin", std::vector<uint8_t>(size_t(SyntheticDisc::kTrack4Sectors) * 2352, 0x22));
+        write_file(dir / "disc (Track 5).bin", raw_track(s.at(45050), track5_at, SyntheticDisc::kTrack5Sectors));
+        write_file(dir / "disc.cue", kCue);
+    };
+    write_disc(45050);
+    const fs::path cue = dir / "disc.cue";
+    const std::string sha = sha256_hex(s.boot);
+    const std::string zero(64, '0');
+    const SupportedDisc discs[] = {
+        {"Fixture (World)", "T-00000", "V1.002", "1ST_READ.BIN", sha},
+        {"Other Game (Europe)", "T-99999", "V2.010", "1ST_READ.BIN", zero},
+    };
+    const SupportedDisc other_first[] = {
+        {"Fixture (World)", "T-00000", "V1.002", "1ST_READ.BIN", zero},
+        {"Other Game (Europe)", "T-99999", "V2.010", "1ST_READ.BIN", sha},
+    };
+    const SupportedDisc elsewhere[] = {{"Fixture (World)", "T-00000", "V1.002", "ALT.BIN", sha}};
+
+    const Identity right = identify(cue, "Fixture (World)", discs);
+    CHECK(right.ok && right.code == 0 && right.title == "Fixture (World)" && right.id == "T-00000" && right.version == "1.002");
+    CHECK(right.message == "This is Fixture (World), T-00000 version 1.002: the right disc.");
+    const Identity any = identify(cue, "", discs);
+    CHECK(any.ok && any.code == 0);
+    // Another build's disc: readable, not the supported one.
+    const Identity other = identify(cue, "Fixture (World)", other_first);
+    CHECK(!other.ok && other.code == 3 && other.title == "Other Game (Europe)");
+    CHECK(other.message == "This is Other Game (Europe). This download is for Fixture (World), T-00000 version 1.002.");
+    // A version nobody knows: what the bootstrap says, and what's needed.
+    const Identity unknown = identify(cue, "Other Game (Europe)", std::span(discs + 1, 1));
+    CHECK(!unknown.ok && unknown.code == 3 && unknown.title == "A SYNTHETIC DISC" && unknown.id == "T-00000" && unknown.version == "1.002");
+    CHECK(unknown.message == "This disc isn't a version this download knows. Its bootstrap says it is A SYNTHETIC DISC, product T-00000, "
+                             "version 1.002. This download is for Other Game (Europe), T-99999 version 2.010.");
+    // A Dreamcast disc without the game's program.
+    const Identity absent = identify(cue, "Fixture (World)", elsewhere);
+    CHECK(!absent.ok && absent.code == 3 && absent.title == "A SYNTHETIC DISC");
+    CHECK(absent.message == "This disc (A SYNTHETIC DISC, product T-00000, version 1.002) has no ALT.BIN, the game's program. "
+                            "This download is for Fixture (World), T-00000 version 1.002.");
+    CHECK(identify(cue, "No Such Build", discs).code == 2);
+    // The real table: this synthetic disc has a different boot program.
+    CHECK(supported_discs().size() == 1 && supported_discs()[0].sha256.size() == 64);
+    const Identity real = identify(cue, "18 Wheeler: American Pro Trucker (Europe)");
+    CHECK(!real.ok && real.code == 3 && real.message.ends_with("This download is for 18 Wheeler: American Pro Trucker (Europe), MK-5106450 version 1.700."));
+    // The JSON: one object, the message escaped.
+    Identity quoted = right;
+    quoted.message = "a \"quote\"\\ and\na line";
+    CHECK(to_json(quoted) == "{\"ok\": true, \"title\": \"Fixture (World)\", \"id\": \"T-00000\", \"version\": \"1.002\", "
+                             "\"message\": \"a \\\"quote\\\"\\\\ and\\na line\"}\n");
+    CHECK(to_json(Identity{}).starts_with("{\"ok\": false, "));
+
+    // Unreadable: the program's sectors say they are elsewhere; a missing
+    // track; a missing file; a folder; a file that isn't a disc image (with a
+    // name in another script); a .chd that isn't one.
+    write_disc(45051);
+    const Identity broken = identify(cue, "Fixture (World)", discs);
+    CHECK(!broken.ok && broken.code == 2 && broken.message.starts_with("Can't read 1ST_READ.BIN from this disc"));
+    fs::remove(dir / "disc (Track 5).bin");
+    const Identity damaged = identify(cue, "Fixture (World)", discs);
+    CHECK(!damaged.ok && damaged.code == 2 && damaged.message.starts_with("Can't read this disc image"));
+    CHECK(identify(dir / "missing.cue", "", discs).code == 2);
+    CHECK(identify(dir, "", discs).code == 2);
+    const fs::path unicode = dir / fs::path(u8"保存.bin");
+    write_file(unicode, std::string_view("\x09\x00", 2));
+    const Identity not_image = identify(unicode, "", discs);
+    CHECK(!not_image.ok && not_image.code == 2 && not_image.message.ends_with("isn't a disc image: choose the disc's .cue, .gdi or .chd file."));
+    write_file(dir / "bad.chd", std::string(4096, 'x'));
+    const auto chd = GdRom::open(dir / "bad.chd");
+    CHECK(!chd.has_value() && chd.error().contains("not a CHD"));
+    CHECK(identify(dir / "bad.chd", "", discs).code == 2);
+    CHECK(GdRom::is_image("a.GDI") && GdRom::is_image("b.chd") && GdRom::is_image("c.Cue") && !GdRom::is_image("d.iso"));
+    fs::remove_all(dir);
+}
+
+// A longjmp across frames, by hand in the shape the lifter generates: `outer`
+// calls setjmp (here, a site armed by hand), then `middle`, which calls
+// `inner`, which "returns" to the site with the stack pointer it had.
+namespace jumps {
+using namespace qilin;
+constexpr uint32_t kSite = 0x8C000108u, kSp = 0x8C00F000u;
+int middle_done = 0;
+void inner(rt::Context& c) {
+    c.r[15] = kSp;
+    c.ret = kSite;  // longjmp: back to setjmp's caller
+}
+void middle(rt::Context& c) {
+    c.r[15] = kSp - 64;
+    inner(c);
+    rt::returned_to(c, 0x8C000204u, 0x8C000200u);
+    ++middle_done;  // never: the frame is unwound
+}
+// Returns how it came back from setjmp: 0 the first time, then r0.
+uint32_t outer(rt::Context& c, std::vector<uint32_t>& seen) {
+    rt::JumpSite site(kSite);
+    for (uint32_t resume = rt::take_resume();;) {
+        try {
+            if (resume == kSite) goto after;
+            site.arm(kSp);
+            c.r[0] = 0;  // setjmp returns 0
+        after:
+            seen.push_back(c.r[0]);
+            if (c.r[0] != 0) return c.r[0];
+            c.r[0] = 7;  // longjmp's value
+            middle(c);
+            return 0;
+        } catch (const rt::Unwind& u) {
+            if (u.site == &site) {
+                resume = kSite;
+                continue;
+            }
+            throw;
+        }
+    }
+}
+}  // namespace jumps
+
+void test_nonlocal_return() {
+    using namespace jumps;
+    rt::Context c{};
+    std::vector<uint32_t> seen;
+    CHECK(outer(c, seen) == 7);
+    CHECK((seen == std::vector<uint32_t>{0, 7}));
+    CHECK(middle_done == 0);
+    // Out of the frame, the site is gone: the same return stops, as a site no frame holds (a
+    // known setjmp site: another thread's), and a return anywhere else as a bad return.
+    c.r[15] = kSp;
+    c.ret = kSite;
+    try {
+        rt::returned_to(c, 0x8C000204u, 0x8C000200u);
+        CHECK(false);
+    } catch (const rt::Stop& e) {
+        CHECK(e.kind == rt::Stop::Unsupported);
+    }
+    c.ret = 0x8C000300u;
+    try {
+        rt::returned_to(c, 0x8C000204u, 0x8C000200u);
+        CHECK(false);
+    } catch (const rt::Stop& e) {
+        CHECK(e.kind == rt::Stop::BadReturn);
+    }
+}
+
+// The libraries' scheduler and a task, by hand in the same shape: the
+// scheduler setjmps and longjmps into the task's context, which first returns
+// to the task's entry function on a stack of its own (a new guest thread);
+// the task yields by a setjmp and a longjmp back, three times, then returns
+// from its entry function, which has nowhere to go.
+namespace threads {
+using namespace qilin;
+constexpr uint32_t kTask = 0x8C000400u, kYield = 0x8C000508u, kSched = 0x8C000608u;
+constexpr uint32_t kTaskStack = 0x8C00E000u, kSchedStack = 0x8C00F800u;
+struct Buf {
+    uint32_t ret, sp;
+};
+Buf task_buf{kTask, kTaskStack}, sched_buf{};
+std::vector<int> log;
+void setjmp_(rt::Context& c, Buf& b) {
+    b = {c.pr, c.r[15]};
+    c.r[0] = 0;
+    c.ret = c.pr;
+}
+void longjmp_(rt::Context& c, const Buf& b) {
+    c.r[15] = b.sp;
+    c.r[0] = 1;
+    c.ret = b.ret;
+}
+void yield(rt::Context& c) {
+    rt::JumpSite site(kYield);
+    for (uint32_t resume = rt::take_resume();;) {
+        try {
+            if (resume == kYield) goto after;
+            c.pr = kYield;
+            site.arm(c.r[15]);
+            setjmp_(c, task_buf);
+            rt::returned_to(c, kYield, kYield - 4);
+        after:
+            if (c.r[0] == 0) {
+                c.pr = 0x8C000520u;
+                longjmp_(c, sched_buf);
+                rt::returned_to(c, 0x8C000520u, 0x8C00051Cu);
+            }
+            return;
+        } catch (const rt::Unwind& u) {
+            if (u.site != &site) throw;
+            resume = kYield;
+        }
+    }
+}
+void task(rt::Context& c) {
+    const uint32_t sp = c.r[15];
+    for (int i = 1; i <= 3; ++i) {
+        log.push_back(i);
+        c.r[15] = sp - 16;  // a frame of its own
+        yield(c);
+        CHECK(c.r[15] == sp - 16);
+        c.r[15] = sp;
+    }
+    c.ret = 0x8C000700u;  // its saved PR: nowhere a frame waits
+}
+void scheduler(rt::Context& c, int rounds) {
+    rt::JumpSite site(kSched);
+    int round = 0;
+    for (uint32_t resume = rt::take_resume();;) {
+        try {
+            if (resume == kSched) goto after;
+            c.pr = kSched;
+            site.arm(c.r[15]);
+            setjmp_(c, sched_buf);
+            rt::returned_to(c, kSched, kSched - 4);
+        after:
+            if (round++ < rounds) {
+                log.push_back(100 + round);
+                c.pr = 0x8C000620u;
+                longjmp_(c, task_buf);
+                rt::returned_to(c, 0x8C000620u, 0x8C00061Cu);
+            }
+            return;
+        } catch (const rt::Unwind& u) {
+            if (u.site != &site) throw;
+            resume = kSched;
+        }
+    }
+}
+}  // namespace threads
+
+// The launcher's replacement: what the game is restarted with, and its argument block.
+
+void test_transfer_ranges() {
+    using namespace wheeler::transfer;
+    CHECK(read_bytes(150, 1) == 2048u);
+    CHECK(!read_bytes(149, 1) && !read_bytes(150, 0));
+    CHECK(read_bytes(150, 0x1FFFFF) == 0xFFFFF800u);
+    CHECK(!read_bytes(150, 0x200000));  // byte count used to wrap to zero
+    CHECK(read_bytes(UINT32_MAX, 151) == 151u * 2048u);
+    CHECK(!read_bytes(UINT32_MAX, 152));  // sector address wrap
+    CHECK(address_range(0xFFFFF800u, 2048));
+    CHECK(!address_range(0xFFFFF800u, 2049));
+    CHECK(!address_range(0x8C000000u, UINT32_MAX));
+}
+
+// A folder served as a disc: the file system a GD-ROM driver reads.
+// The sound CPU's instructions (docs/sound.md).
+void test_arm_decoder() {
+    using qilin::arm::Op;
+    using qilin::arm::decode;
+    // mov sp, #0xB000 (an immediate rotated: 0x0B ror 20)
+    auto in = decode(0xE3A0DA0Bu);
+    CHECK(in.op == Op::mov && in.rd == 13 && in.imm && in.value == 0xB000u && in.cond == 14);
+    // bl 0x75c from 0x148
+    in = decode(0xEB000183u);
+    CHECK(in.op == Op::bl && in.branch_target(0x148) == 0x75Cu);
+    // ldr r0, [pc, #2908]
+    in = decode(0xE59F0B5Cu);
+    CHECK(in.op == Op::ldr && in.rn == 15 && in.rd == 0 && in.imm && in.value == 2908 && in.pre && in.up);
+    // mrs sl, cpsr; msr cpsr_fc, sl
+    in = decode(0xE10FA000u);
+    CHECK(in.op == Op::mrs && in.rd == 10 && !in.spsr);
+    in = decode(0xE129F00Au);
+    CHECK(in.op == Op::msr && in.rm == 10 && in.fields == 9);
+    // stmfd sp!, {lr}; ldm sp, {pc}^
+    in = decode(0xE92D4000u);
+    CHECK(in.op == Op::stm && in.rn == 13 && in.writeback && in.pre && !in.up && in.list == 0x4000);
+    in = decode(0xE8DD8000u);
+    CHECK(in.op == Op::ldm && in.s && in.list == 0x8000 && in.writes_pc());
+    // movne r9, #0; lsl sl, sl, #2 (a mov with a shifted register)
+    in = decode(0x13A09000u);
+    CHECK(in.op == Op::mov && in.cond == 1);
+    in = decode(0xE1A0A10Au);
+    CHECK(in.op == Op::mov && in.rm == 10 && in.amount == 2 && in.shift == qilin::arm::Shift::lsl);
+    // ARMv4 encodings decode, marked: ldrh r0, [r1]; umull r0, r1, r2, r3
+    in = decode(0xE1D100B0u);
+    CHECK(in.op == Op::ldrh && in.armv4);
+    in = decode(0xE0810392u);
+    CHECK(in.op == Op::umull && in.armv4);
+    // A compare without S isn't one: undefined.
+    CHECK(decode(0x03020100u).op == Op::undefined);
+}
+
+// The sound driver's jumps into straight-line code (`add rP, pc, #0; add pc, rP, rI`): with the
+// index masked just before (0x5ed4), and loaded from memory (0xa94). Both become switches over
+// their entries, not returns.
+void test_arm_lifter_jumps() {
+    const uint32_t words[] = {
+        0xEA000006u,  // 00 b 0x20
+        0xEA00000Du,  // 04 b 0x40
+        0xE1A0F00Eu, 0xE1A0F00Eu, 0xE1A0F00Eu, 0xE1A0F00Eu, 0xE1A0F00Eu, 0xE1A0F00Eu,  // 08-1c mov pc, lr
+        0xE200000Cu,  // 20 and r0, r0, #0xc
+        0xE28F3000u,  // 24 add r3, pc, #0
+        0xE083F000u,  // 28 add pc, r3, r0
+        0xE1A04084u,  // 2c mov r4, r4, lsl #1
+        0xEA000001u,  // 30 b 0x3c
+        0xE1A00000u,  // 34 nop
+        0xE1A040A4u,  // 38 mov r4, r4, lsr #1
+        0xE1A0F00Eu,  // 3c mov pc, lr
+        0xE5D5103Du,  // 40 ldrb r1, [r5, #0x3d]
+        0xE28F2000u,  // 44 add r2, pc, #0
+        0xE082F001u,  // 48 add pc, r2, r1
+        0xE1A04084u,  // 4c mov r4, r4, lsl #1
+        0xEA000001u,  // 50 b 0x5c
+        0xE1A00000u,  // 54 nop
+        0xE1A040A4u,  // 58 mov r4, r4, lsr #1
+        0xE5854034u,  // 5c str r4, [r5, #0x34]
+        0xE1A0F00Eu,  // 60 mov pc, lr
+    };
+    qilin::arm::Image image;
+    for (const uint32_t w : words)
+        for (int b = 0; b < 4; ++b) image.bytes.push_back(static_cast<uint8_t>(w >> (8 * b)));
+    qilin::arm::ArmLifter lifter(image);
+    lifter.run();
+    const auto& fns = lifter.functions();
+    CHECK(fns.contains(0x00) && fns.contains(0x04));
+    if (!fns.contains(0x00) || !fns.contains(0x04)) return;
+    const auto& masked = fns.at(0x00).tables;
+    CHECK(masked.contains(0x28) && masked.at(0x28) == std::vector<uint32_t>({0x2C, 0x30, 0x34, 0x38}));
+    const auto& loaded = fns.at(0x04).tables;
+    CHECK(loaded.contains(0x48) && loaded.at(0x48) == std::vector<uint32_t>({0x4C, 0x50, 0x54, 0x58, 0x5C, 0x60}));
+    const std::string code = lifter.emit(fns.at(0x00));
+    CHECK(code.contains("switch (r) { case 0x0000002cu: goto L_00002c; "));
+    CHECK(code.contains("default: rt::stop(rt::Stop::BadJump, 0x00000028u, r); }"));
+}
+
+// The font served in place of the boot ROM's: the scaling, and the layout the game's library reads.
+void test_romfont() {
+    namespace rf = wheeler::romfont;
+    // A single pixel: a 3x3 block at three times the size, which halves to (0,0), (1,0) and (0,1)
+    // (two or more of their four pixels set) but not (1,1) (one).
+    std::vector<uint8_t> dot(8 * 16, 0);
+    dot[0] = 1;
+    const std::vector<uint8_t> s = rf::scale_glyph(dot, 8);
+    CHECK(s.size() == 12 * 24);
+    CHECK(s[0] == 1 && s[1] == 1 && s[12] == 1 && s[13] == 0 && s[2] == 0 && s[24] == 0);
+    // A vertical stroke stays one solid column band, all 24 rows.
+    std::vector<uint8_t> bar(16 * 16, 0);
+    for (int y = 0; y < 16; ++y) bar[size_t(y) * 16 + 8] = 1;
+    const std::vector<uint8_t> b = rf::scale_glyph(bar, 16);
+    bool solid = true;
+    for (int y = 0; y < 24; ++y) solid &= b[size_t(y) * 24 + 12] == 1 && b[size_t(y) * 24 + 2] == 0;
+    CHECK(b.size() == 24 * 24 && solid);
+    const std::vector<uint8_t>& f = rf::image();
+    CHECK(f.size() == rf::kGlyphBytes && rf::kWideStart == 0x2880u);
+    const auto blank = [&](uint32_t at, uint32_t n) {
+        for (uint32_t i = 0; i < n; ++i)
+            if (f[at + i]) return false;
+        return true;
+    };
+    CHECK(blank(0, rf::kNarrowBytes));                                         // ' '
+    CHECK(!blank(('A' - 32) * rf::kNarrowBytes, rf::kNarrowBytes));            // 'A'
+    CHECK(blank(rf::kWideStart, rf::kWideBytes));                              // JIS 0x2121, the ideographic space
+    CHECK(!blank(rf::kWideStart + 203 * rf::kWideBytes, rf::kWideBytes));      // JIS 0x2330, full-width 0 (the game's 203)
+    CHECK(!blank(rf::kWideStart + 658 * rf::kWideBytes, rf::kWideBytes));      // JIS 0x3021, the first kanji
+    CHECK(blank(rf::kWideStart + (7 * 94 - 1) * rf::kWideBytes, rf::kWideBytes));  // row 7's unassigned end
+}
+
+void test_folder_drive() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "qilin_folder_drive_test";
+    fs::remove_all(dir);
+    fs::create_directories(dir / "sub");
+    const auto write = [](const fs::path& p, const std::string& text) { std::ofstream(p, std::ios::binary) << text; };
+    write(dir / "IP.BIN", std::string(32768, 'I'));
+    write(dir / "a.bin", "hello");
+    write(dir / "sub" / "b.txt", std::string(3000, 'b'));
+    std::string why;
+    CHECK(wheeler::Drive::of_folder(dir, why) == nullptr);  // no disc.json: the disc's sectors unknown
+    write(dir / "disc.json", R"({"files": [{"path": "A.BIN", "sector": 50000, "size": 4},
+        {"path": "SUB/B.TXT", "sector": 50010, "size": 3000}]})");
+    CHECK(wheeler::Drive::of_folder(dir, why) == nullptr);  // A.BIN's size differs
+    write(dir / "disc.json", R"({"files": [{"path": "A.BIN", "sector": 50000, "size": 5},
+        {"path": "SUB/B.TXT", "sector": 50010, "size": 3000}]})");
+    const std::string good_layout = R"({"files": [{"path":"A.BIN","sector":50000,"size":5},
+        {"path":"SUB/B.TXT","sector":50010,"size":3000}]})";
+    const std::vector<std::string> bad_layouts = {
+        R"({"files":[{"path":"A.BIN","sector":"oops","size":5}]})",
+        R"({"files":[{"path":"A.BIN","sector":4295017296,"size":5}]})",
+        R"({"files":[{"path":"A.BIN","sector":-1,"size":5}]})",
+        R"({"files":[{"path":"A.BIN","size":5},{"path":"SUB/B.TXT","sector":50010,"size":3000}]})",
+        R"({"files":[{"path":"A.BIN","sector":50000,"size":5},{"path":"A.BIN","sector":50001,"size":5}]})",
+        R"({"files":[{"path":"A.BIN","sector":50000,"size":5},{"path":"SUB/B.TXT","sector":50000,"size":3000}]})",
+        R"({"files":[{"path":"A.BIN","sector":50000,"size":5},{"path":"SUB/B.TXT","sector":4294967295,"size":3000}]})",
+        R"({"files":[{"path":"A.BIN","sector":50000xyz,"size":5}]})"
+    };
+    for (const auto& bad : bad_layouts) {
+        write(dir / "disc.json", bad);
+        CHECK(wheeler::Drive::of_folder(dir, why) == nullptr);
+        CHECK(!why.empty());
+    }
+    write(dir / "disc.json", good_layout);
+    auto drive = wheeler::Drive::of_folder(dir, why);
+    CHECK(drive != nullptr);
+    if (!drive) return;
+    uint8_t s[2048];
+    CHECK(drive->read(45000, s) && s[0] == 'I');
+    CHECK(drive->read(45016, s) && s[0] == 1 && std::memcmp(s + 1, "CD001", 5) == 0);
+    const auto le = [](const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; };
+    const uint32_t root = le(s + 156 + 2);
+    // The root: ".", "..", A.BIN;1, SUB.
+    std::map<std::string, std::pair<uint32_t, uint32_t>> names;
+    const auto list = [&](uint32_t sector) {
+        names.clear();
+        uint8_t d[2048];
+        CHECK(drive->read(sector, d));
+        for (size_t at = 0; at < 2048 && d[at];) {
+            names[std::string(reinterpret_cast<const char*>(d + at + 33), d[at + 32])] = {le(d + at + 2), le(d + at + 10)};
+            at += d[at];
+        }
+    };
+    list(root);
+    CHECK(names.size() == 4 && names.contains("A.BIN;1") && names.contains("SUB") && !names.contains("IP.BIN;1"));
+    CHECK(names["A.BIN;1"].second == 5 && names["A.BIN;1"].first == 50000);
+    CHECK(drive->read(names["A.BIN;1"].first, s) && std::memcmp(s, "hello", 5) == 0 && s[5] == 0);
+    list(names["SUB"].first);
+    CHECK(names.contains("B.TXT;1") && names["B.TXT;1"].second == 3000 && names["B.TXT;1"].first == 50010);
+    CHECK(drive->read(names["B.TXT;1"].first + 1, s) && s[951] == 'b' && s[952] == 0);
+    CHECK(!drive->read(44999, s));
+    drive.reset();
+    for (unsigned i = 0; i < 200; ++i) fs::create_directories(dir / ("directory_" + std::to_string(i)));
+    drive = wheeler::Drive::of_folder(dir, why);
+    CHECK(drive != nullptr);
+    if (drive) {
+        CHECK(drive->read(45016, s));
+        const uint32_t bytes = le(s + 132), little = le(s + 140);
+        const uint32_t big = uint32_t(s[148]) << 24 | uint32_t(s[149]) << 16 | uint32_t(s[150]) << 8 | s[151];
+        const uint32_t sectors = (bytes + 2047) / 2048;
+        CHECK(sectors > 1 && big == little + sectors && le(s + 158) == big + sectors);
+        std::array<uint8_t, 2064> guarded;
+        for (uint32_t k = 0; k < sectors * 2; ++k) {
+            guarded.fill(0xA5);
+            CHECK(drive->read(little + k, guarded.data()));
+            CHECK(std::all_of(guarded.begin() + 2048, guarded.end(), [](uint8_t v) { return v == 0xA5; }));
+        }
+    }
+    drive.reset();
+#if !defined(_WIN32)
+    // Windows' legacy host path limit may reject this fixture first.
+    const auto long_name = dir / std::string(222, 'N');
+    write(long_name, "x");
+    CHECK(wheeler::Drive::of_folder(dir, why) == nullptr && why.find("too long") != std::string::npos);
+    fs::remove(long_name);
+#endif
+    fs::remove_all(dir);
+}
+
+void test_guest_threads() {
+    using namespace threads;
+    rt::g_guest_threads = true;
+    rt::Context c{};
+    c.r[15] = kSchedStack;
+    try {
+        scheduler(c, 5);
+        CHECK(false);
+    } catch (const rt::Stop& e) {
+        // The task ended by returning from its entry function: the scheduler hears of it.
+        CHECK(e.kind == rt::Stop::BadReturn && e.value == 0x8C000700u);
+    }
+    CHECK((log == std::vector<int>{101, 1, 102, 2, 103, 3, 104}));
+    // A task left suspended, then one started on its stack: the first ends (its frames unwound).
+    log.clear();
+    task_buf = {kTask, kTaskStack};
+    c.r[15] = kSchedStack;
+    scheduler(c, 1);
+    CHECK((log == std::vector<int>{101, 1}));
+    log.clear();
+    task_buf = {kTask, kTaskStack};
+    c.r[15] = kSchedStack;
+    scheduler(c, 2);
+    CHECK((log == std::vector<int>{101, 1, 102, 2}));
+    // A program restart: every suspended task ends, and the next start is like the first.
+    rt::end_guest_threads();
+    log.clear();
+    task_buf = {kTask, kTaskStack};
+    c.r[15] = kSchedStack;
+    scheduler(c, 1);
+    CHECK((log == std::vector<int>{101, 1}));
+    rt::end_guest_threads();
+    rt::g_guest_threads = false;
+}
+
+}  // namespace
+
+// The tables `qilin lift` generates, for dispatch.cpp: the task, and the setjmp sites.
+namespace qilin::rt {
+extern const FnEntry g_functions[] = {{threads::kTask, threads::task, false, false}};
+extern const size_t g_function_count = 1;
+extern const char g_lifted_sha256[] = "";
+extern const JumpSiteEntry g_jump_sites[] = {{jumps::kSite, nullptr}, {threads::kYield, nullptr}, {threads::kSched, nullptr}};
+extern const size_t g_jump_site_count = 3;
+}  // namespace qilin::rt
+
+void test_rtc() {
+    namespace rt = qilin::rt;
+    constexpr uint32_t base = 0xA0710000u;
+    wheeler::map_rtc();
+    const auto read_time = [&] {
+        for (;;) {
+            const uint32_t high = rt::bus_read(base, 4), low = rt::bus_read(base + 4, 4);
+            if (rt::bus_read(base, 4) == high) return high << 16 | low;
+        }
+    };
+    const auto near = [&](uint32_t expected) { CHECK(read_time() - expected <= 1u); };
+    // Use zones on both sides of UTC. Restore the process's timezone before
+    // the other tests run.
+    const char* old_tz = std::getenv("TZ");
+    const bool had_tz = old_tz != nullptr;
+    const std::string saved_tz = old_tz ? old_tz : "";
+    const auto zone = [](const char* value) {
+#ifdef _WIN32
+        _putenv_s("TZ", value ? value : "");
+        _tzset();
+#else
+        if (value) setenv("TZ", value, 1);
+        else unsetenv("TZ");
+        tzset();
+#endif
+    };
+    for (const auto& [name, offset] : {std::pair{"EST5", -5 * 3600}, {"JST-9", 9 * 3600}}) {
+        zone(name);
+        near(static_cast<uint32_t>(std::time(nullptr) + 631152000 + offset));
+    }
+    zone(had_tz ? saved_tz.c_str() : nullptr);
+    const uint32_t original = read_time();
+    CHECK(rt::bus_read(base + 8, 4) == 0);
+    rt::bus_write(base + 8, 2, 4);  // only bit 0 enables writes
+    rt::bus_write(base, 0, 4);
+    rt::bus_write(base + 4, 0, 4);
+    near(original);  // disabled writes do nothing
+
+    const auto set_time = [&](uint32_t value, bool low_first) {
+        rt::bus_write(base + 8, 1, 4);
+        if (low_first) rt::bus_write(base + 4, value & 0xFFFFu, 4);
+        rt::bus_write(base, value >> 16, 4);
+        if (!low_first) rt::bus_write(base + 4, value & 0xFFFFu, 4);
+        near(value);
+    };
+    set_time(0x90001234u, true);  // the game's low-then-high sequence
+    set_time(0x90005678u, true);  // another adjustment, same high half
+    set_time(0x90015678u, true);  // cross a high-half boundary
+    set_time(0x80002345u, false); // high-then-low works too
+    rt::bus_write(base, 0xFFFF8000u, 4);
+    rt::bus_write(base + 4, 0xFFFF2345u, 4);
+    near(0x80002345u);  // only the low 16 bits of each register are used
+    set_time(original, true);
+    rt::bus_write(base + 8, 0, 4);
+    rt::unmap_all();
+}
+
+int main() {
+    test_rtc();
+    test_sha256();
+    test_decoder();
+    test_ip_bin();
+    test_boot_file();
+    test_cfg();
+    test_lifter();
+    test_floating_point();
+    test_lifter_floating_point();
+    test_gdrom();
+    test_identify();
+    test_nonlocal_return();
+    test_guest_threads();
+    test_folder_drive();
+    test_transfer_ranges();
+    test_arm_decoder();
+    test_arm_lifter_jumps();
+    test_romfont();
+    if (failures) {
+        std::println(stderr, "{} check(s) failed", failures);
+        return 1;
+    }
+    std::println("all tests passed");
+    return 0;
+}
