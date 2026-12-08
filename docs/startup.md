@@ -14,6 +14,10 @@ Katana starts and resumes tasks with its context save routine at `0x8C195144` an
 
 The Windows Vulkan build renders the Sega and CRI logos, the 3D truck-selection screen, and the opening Key West race. Scripted throttle input accelerated the truck to 51 km/h in the first race. The renderer dispatches through address tables and executable SH-4 branch slots. Its hand-written submission functions install local return addresses so a final jump can return through their own epilogues.
 
-A 140-second Windows run from the Redump CUE reached the Key West time limit and displayed the Continue countdown. The race exercised two more object callback tables, including a table that interleaves callbacks with data pointers. The captured 44.1 kHz stereo mix contained game audio and clipped during loud sections of the race. The game also opened a formatted 128 KiB VMU image in the test profile. Save persistence still needs a run that writes a game entry.
+A 140-second Windows run from the Redump CUE reached the Key West time limit and displayed the Continue countdown. The race exercised two more object callback tables, including a table that interleaves callbacks with data pointers.
+
+The host audio limiter shares one gain between both channels during loud peaks. In a 15-second Key West capture at 44.1 kHz, the earlier build reached the signed 16-bit rails on 4.5% of left-channel samples and 4.8% of right-channel samples. The new build reached neither rail and peaked at −0.26 dBFS.
 
 The GDI descriptor for the same disc reached the Continue screen, accepted Start, and loaded a fresh Key West attempt. Scripted throttle moved the truck after the restart.
+
+On Windows, the game's Options menu saved Hard difficulty to a fresh 128 KiB VMU image as the five-block `18WHDATA.SYS` entry. A fresh process picked up Hard at startup. After changing the setting to Normal, the Options menu's Load command restored Hard from the same image.

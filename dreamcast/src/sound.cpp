@@ -214,6 +214,20 @@ void (*g_tick)() = nullptr;
 uint64_t g_rendered = 0;     // samples rendered since guest time 0
 std::vector<int16_t> g_out;  // rendered, not yet taken by the mixer thread
 
+void limit_output(float& left, float& right) {
+    constexpr float ceiling = 32767.0f;
+    constexpr float knee = 24576.0f;
+    constexpr float headroom = ceiling - knee;
+    const float peak = std::max(std::abs(left), std::abs(right));
+    if (peak <= knee) return;
+    // A soft knee approaches the output ceiling without flattening loud
+    // samples. One gain for both channels preserves the stereo balance.
+    const float excess = peak - knee;
+    const float gain = (knee + headroom * (excess / (excess + headroom))) / peak;
+    left *= gain;
+    right *= gain;
+}
+
 void render(uint64_t samples) {
     struct Live {
         Channel* c;
@@ -240,7 +254,10 @@ void render(uint64_t samples) {
         pan(v & 0x1Fu, cd_l[k], cd_r[k]);
         cd_l[k] *= send_level((v >> 8) & 15u), cd_r[k] *= send_level((v >> 8) & 15u);
     }
-    const float master = send_level(reg(0x2800) & 15u);
+    const uint32_t output = reg(0x2800);
+    // DAC18B leaves two extra bits of mixer headroom. Scale the sum to the
+    // host's 16-bit range before applying the output limiter.
+    const float master = send_level(output & 15u) * ((output & 0x100u) ? 0.25f : 1.0f);
     const size_t at = g_out.size();
     g_out.resize(at + samples * 2);
     for (uint64_t s = 0; s < samples; ++s) {
@@ -257,8 +274,11 @@ void render(uint64_t samples) {
         float in_l = 0, in_r = 0;
         cd_sample(in_l, in_r);
         left += in_l * cd_l[0] + in_r * cd_l[1], right += in_l * cd_r[0] + in_r * cd_r[1];
-        g_out[at + 2 * s] = static_cast<int16_t>(std::clamp(left * master, -32768.0f, 32767.0f));
-        g_out[at + 2 * s + 1] = static_cast<int16_t>(std::clamp(right * master, -32768.0f, 32767.0f));
+        left *= master;
+        right *= master;
+        limit_output(left, right);
+        g_out[at + 2 * s] = static_cast<int16_t>(left);
+        g_out[at + 2 * s + 1] = static_cast<int16_t>(right);
     }
 }
 

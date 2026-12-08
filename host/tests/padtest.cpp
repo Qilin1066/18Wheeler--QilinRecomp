@@ -1,7 +1,7 @@
 // A controller reaches the game: a virtual Xbox-layout gamepad (SDL's own
 // virtual joystick), connected before the window opens as a player's usually
 // is, and one connected later. Each press must show in Display::buttons().
-// Needs a focused window: skips (exit 77) without a usable interactive display.
+// Needs a Vulkan window. The test controls focus independently of the desktop.
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
@@ -12,6 +12,12 @@
 #include <string>
 
 #include "qilin/host/display.hpp"
+
+namespace qilin::host {
+struct DisplayInputTest {
+    static void bind_focus(Display& display, const bool& focused) { display.test_input_focus_ = &focused; }
+};
+}  // namespace qilin::host
 
 namespace {
 int g_failures = 0;
@@ -54,14 +60,6 @@ bool reaches(qilin::host::Display& d, uint32_t want) {
     return false;
 }
 
-bool focus_window(qilin::host::Display& display) {
-    if (!display.focused()) SDL_RaiseWindow(static_cast<SDL_Window*>(display.sdl_window()));
-    for (int i = 0; i < 100 && !display.focused(); ++i) {
-        display.poll();
-        SDL_Delay(5);
-    }
-    return display.focused();
-}
 }  // namespace
 
 int main() {
@@ -86,9 +84,10 @@ int main() {
     o.width = 320, o.height = 180;
     SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
     check(SDL_InitSubSystem(SDL_INIT_AUDIO), "another component owns audio");
-    const bool ran = [&] {
+    {
+        bool focused = true;
         qilin::host::Display d(o);  // SDL_Init again: counted, harmless
-        if (!focus_window(d)) return false;
+        qilin::host::DisplayInputTest::bind_focus(d, focused);
 
         namespace h = qilin::host;
         check(reaches(d, 0), "connected before the window: nothing held");
@@ -163,16 +162,17 @@ int main() {
               !(d.pad_state(2).buttons & h::kPadY) && !(d.pad_state(3).buttons & h::kPadY),
               "fifth controller's own input reaches only its newly assigned port");
         check(d.pad_state(1).connected && d.pad_state(2).connected && d.pad_state(3).connected, "other controllers keep their ports");
+        focused = false;
+        d.poll();
+        check(d.buttons() == 0 && !(d.pad_state(0).buttons & h::kPadY), "losing focus clears held controller input");
+        focused = true;
+        check(reaches(d, h::kPadA | h::kPadB | h::kPadY), "refocusing restores held controller input");
         SDL_CloseJoystick(j3); SDL_CloseJoystick(j4); SDL_CloseJoystick(jw);
         SDL_CloseJoystick(jo);
-
-        return true;
-    }();
-    if (!ran) std::printf("padtest: the display could not give the test window input focus\n");
+    }
     check((SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) != 0, "display destruction preserves another owner's audio");
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
     SDL_Quit();  // the test's original video/gamepad references
-    if (!ran) return g_failures || std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;
     std::printf("padtest: %s\n", g_failures ? "FAILED" : "passed");
     return g_failures ? 1 : 0;
 }

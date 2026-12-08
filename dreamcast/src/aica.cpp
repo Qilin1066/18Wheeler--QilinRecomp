@@ -462,6 +462,8 @@ void reg_write(uint32_t a, uint32_t v, unsigned n) {
         auto held = sound::lock();
         std::memcpy(&old, g_regs + off, 4);
         std::memcpy(g_regs + off, &v, 4);
+        if (off == 0x2800u && ((old ^ v) & 0x10Fu) && std::getenv("QILIN_TRACE_SOUND"))
+            std::fprintf(stderr, "AICA: DAC %u-bit, master level %u\n", (v & 0x100u) ? 18u : 16u, v & 15u);
         if (off < 0x2000u && (off & 0x7Fu) == 0 && (v & 0x8000u)) sound::key_execute();
         if (!g_cpu.start && a == kArmReset && (old & 1u) && !(v & 1u)) start_driver();
     }

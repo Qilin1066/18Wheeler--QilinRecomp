@@ -1132,12 +1132,14 @@ double Display::refresh_rate() const {
     return m->refresh_rate_numerator && m->refresh_rate_denominator
                ? double(m->refresh_rate_numerator) / double(m->refresh_rate_denominator) : double(m->refresh_rate);
 }
+bool Display::focused() const {
+    if (test_input_focus_) return *test_input_focus_;
 #if defined(QILIN_IOS)
-// The app's only window has the input whenever the app is in front.
-bool Display::focused() const { return impl_->window && !impl_->background; }
+    return impl_->window && !impl_->background;
 #else
-bool Display::focused() const { return impl_->window && (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_INPUT_FOCUS); }
+    return impl_->window && (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_INPUT_FOCUS);
 #endif
+}
 bool Display::in_background() const { return impl_->background; }
 Display::PadState Display::pad_state() const { return pad_state(0); }
 Display::PadState Display::pad_state(unsigned player) const {
