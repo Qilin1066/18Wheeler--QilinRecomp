@@ -60,3 +60,4 @@
 - PowerVR, translucent lists the renderer sorts itself: no draw writes depth, so a nearer translucent surface no longer hides one sorted behind it (Metropolis Street Racer d033b7d).
 - PowerVR with MSAA: sorted translucency keeps each sample's depth-tested coverage and blends against each opaque sample, so ribbons and smoke have no seams along their triangle edges; GPUs without post-depth coverage keep the triangle sorter (Toy Commander 67553c5; shaders rebuilt).
 - File store: a path through a file (ENOTDIR on Linux and macOS) is a missing file, not an unreadable one (Toy Commander c845bf7).
+- Add a stick dead zone setting (F1, Controls, or stick_deadzone in [controls]): 0, the default, keeps the game's own handling; up to 50 percent of the left stick's travel reads as the centre, the rest rescaled over the whole range. Kept in step with Toy Commander and Metropolis Street Racer.
