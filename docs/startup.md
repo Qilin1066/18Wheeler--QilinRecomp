@@ -21,3 +21,5 @@ The host audio limiter shares one gain between both channels during loud peaks. 
 The GDI descriptor for the same disc reached the Continue screen, accepted Start, and loaded a fresh Key West attempt. Scripted throttle moved the truck after the restart.
 
 On Windows, the game's Options menu saved Hard difficulty to a fresh 128 KiB VMU image as the five-block `18WHDATA.SYS` entry. A fresh process picked up Hard at startup. After changing the setting to Normal, the Options menu's Load command restored Hard from the same image.
+
+The Windows smoke runner reached active gameplay in all four modes. Arcade entered Key West and responded to throttle. Parking Challenge entered Factory I and reached its time limit. Score Attack started the Oval and reached 79 km/h. Versus rendered a split-screen Oval race with both trucks moving under independently scripted Maple input.

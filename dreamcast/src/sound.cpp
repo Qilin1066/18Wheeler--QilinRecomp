@@ -284,6 +284,7 @@ void render(uint64_t samples) {
 
 // The output: the host's device, a WAV file, or neither.
 std::unique_ptr<qilin::host::AudioOut> g_device;
+std::mutex g_wav_mutex;
 std::FILE* g_wav = nullptr;
 uint32_t g_wav_bytes = 0;
 
@@ -292,9 +293,24 @@ void wav_header() {
     uint8_t h[44] = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 2, 0,
                      0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 16, 0, 'd', 'a', 't', 'a', 0, 0, 0, 0};
     le32(h + 4, 36 + g_wav_bytes), le32(h + 24, kRate), le32(h + 28, kRate * 4), le32(h + 40, g_wav_bytes);
-    std::fseek(g_wav, 0, SEEK_SET);
-    std::fwrite(h, 1, sizeof h, g_wav);
-    std::fseek(g_wav, 0, SEEK_END);
+    if (std::fseek(g_wav, 0, SEEK_SET) != 0 || std::fwrite(h, 1, sizeof h, g_wav) != sizeof h)
+        rt::fatal("QILIN_WAV: cannot write the WAV header");
+}
+
+void write_wav(const std::vector<int16_t>& block) {
+    const std::lock_guard guard(g_wav_mutex);
+    if (!g_wav) return;
+    constexpr uint32_t max_data_bytes = UINT32_MAX - 36;
+    if (block.size() > (max_data_bytes - g_wav_bytes) / sizeof(int16_t))
+        rt::fatal("QILIN_WAV: exceeded the RIFF size limit");
+    if (std::fwrite(block.data(), sizeof(int16_t), block.size(), g_wav) != block.size())
+        rt::fatal("QILIN_WAV: cannot write the PCM samples");
+    g_wav_bytes += static_cast<uint32_t>(block.size() * sizeof(int16_t));
+    std::fpos_t end;
+    if (std::fgetpos(g_wav, &end) != 0) rt::fatal("QILIN_WAV: cannot record the stream position");
+    wav_header();
+    if (std::fsetpos(g_wav, &end) != 0 || std::fflush(g_wav) != 0)
+        rt::fatal("QILIN_WAV: cannot flush the capture");
 }
 
 }  // namespace
@@ -386,6 +402,14 @@ void set_paused(bool paused) {
 std::string g_device_name;  // set_device's
 void set_device(std::string name) { g_device_name = std::move(name); }
 
+void finish_capture() {
+    const std::lock_guard guard(g_wav_mutex);
+    if (!g_wav) return;
+    const int result = std::fclose(g_wav);
+    g_wav = nullptr;
+    if (result != 0) rt::fatal("QILIN_WAV: cannot close the capture");
+}
+
 void start() {
     // The sound starts now, not at guest time 0: the time before (MSR's intro
     // movie, played first) had no sound of the chip's, and rendering it all
@@ -400,8 +424,9 @@ void start() {
         g_wav = qilin::open_utf8(path, "wb");
         if (!g_wav) rt::fatal("QILIN_WAV: cannot write %s", path.c_str());
         wav_header();
+        if (std::fflush(g_wav) != 0) rt::fatal("QILIN_WAV: cannot flush the WAV header");
     }
-    std::thread([] {
+    std::thread([capture = g_wav != nullptr] {
         std::vector<int16_t> block;
         const char* stats_env = std::getenv("QILIN_SOUND_STATS");
         const bool stats_always = stats_env && *stats_env && *stats_env != '0';
@@ -442,12 +467,7 @@ void start() {
             }
             if (block.empty()) continue;
             if (g_device) g_device->push(block.data(), block.size() / 2, kRate);
-            if (g_wav) {
-                std::fwrite(block.data(), 2, block.size(), g_wav);
-                g_wav_bytes += static_cast<uint32_t>(block.size() * 2);
-                wav_header();
-                std::fflush(g_wav);
-            }
+            if (capture) write_wav(block);
         }
     }).detach();
 }

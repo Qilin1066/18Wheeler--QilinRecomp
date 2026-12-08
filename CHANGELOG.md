@@ -11,3 +11,36 @@
 - Run the embedded AICA driver as lifted ARM code and add the ARM lift to the launcher build.
 - Resume Katana tasks through the game's context save and restore routines.
 - Keep unchanged generated sources available for incremental host builds.
+
+### Gameplay replay and capture
+
+1. Address any of the four Maple controller ports in a replay.
+2. Keep a replay-controlled port connected from startup so multiplayer menus can find it.
+3. Script horizontal steering at any stick position.
+4. Script the vertical stick axis independently.
+5. Vary trigger pressure from 0 to 255.
+6. Combine scripted button presses with a live controller's buttons.
+7. Apply the last active event on each analog axis, including zero pressure.
+8. Store a repeated press as one event regardless of how long it repeats.
+9. Evaluate holds and repeats without overflowing at the end of the picture counter.
+10. Reject malformed numbers, reversed ranges, and incomplete replay events.
+11. Keep the previous script when a replacement fails to parse.
+12. Report invalid replay and capture options before opening Vulkan.
+13. End a run at a specified picture and log the reached count.
+14. Write the final picture's screenshot and RAM dump before exiting.
+15. Capture explicitly selected picture numbers as well as regular intervals.
+16. Sort and deduplicate exact capture schedules.
+17. Require a complete, valid list for scheduled RAM dumps.
+18. Create capture folders automatically, including Unicode paths.
+19. Validate both headless screen dimensions and reject trailing input.
+20. Require a valid whole-number internal resolution scale.
+21. Use the full 64-bit picture count for scheduled scene dumps.
+22. Read the displayed framebuffer for scripted screenshots.
+23. Use the displayed framebuffer for F9 and skip it if a resize replaced the image.
+24. Reuse the Vulkan readback buffer across captures.
+25. Check screenshot dimensions, header writes, and pixel writes.
+26. Reuse the CPU buffer used to strip alpha from PPM captures.
+27. Check WAV header, sample, seek, flush, and close operations.
+28. Preserve large WAV offsets and stop before the RIFF size field overflows.
+29. Close the WAV after the last complete block on normal exit.
+30. Run Arcade, Parking, Score Attack, and Versus with isolated saves, fixed limits, capture checks, and optional audio verification.

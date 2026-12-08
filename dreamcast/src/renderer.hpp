@@ -160,8 +160,9 @@ public:
     // been drawn there.
     Picture picture(uint32_t frame_buffer) const;
 
-    // The last frame buffer drawn, RGBA8 (tests, screenshots).
+    // RGBA8 readback of the last frame buffer drawn or of a selected picture.
     std::vector<uint8_t> read_back();
+    std::vector<uint8_t> read_back(const Picture& picture);
 
     struct Stats {
         uint32_t draws = 0, triangles = 0, culled = 0, textures = 0, uploads = 0, dropped = 0;
