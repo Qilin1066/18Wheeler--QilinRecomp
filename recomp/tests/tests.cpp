@@ -1010,7 +1010,13 @@ void test_floating_point() {
     // Conversions.
     CHECK(float_s(0x7FFFFFFFu) == 0x4F000000u);
     CHECK(ftrc_s(bits(-2.7f)) == 0xFFFFFFFEu && ftrc_s(bits(3e9f)) == 0x7FFFFFFFu);
-    CHECK(ftrc_s(bits(-3e9f)) == 0x80000000u && ftrc_s(0x7FC00000u) == 0x7FFFFFFFu && ftrc_s(0xFFC00000u) == 0x7FFFFFFFu);
+    CHECK(ftrc_s(bits(-3e9f)) == 0x80000000u);
+    CHECK(ftrc_s(0x7FC00000u) == 0x80000000u && ftrc_s(0xFFC00000u) == 0x80000000u);
+    CHECK(ftrc_s(0x7F800000u) == 0x7FFFFFFFu && ftrc_s(0xFF800000u) == 0x80000000u);
+    CHECK(ftrc_d(0x7FF8000000000000ull) == 0x80000000u && ftrc_d(0xFFF8000000000000ull) == 0x80000000u);
+    CHECK(ftrc_d(b64(2147483647.75)) == 0x7FFFFFFFu && ftrc_d(b64(2147483648.0)) == 0x7FFFFFFFu);
+    CHECK(ftrc_d(b64(-2147483647.75)) == 0x80000001u && ftrc_d(b64(-2147483648.75)) == 0x80000000u);
+    CHECK(ftrc_d(b64(-2147483649.0)) == 0x80000000u);
     CHECK(fcnvds(std::bit_cast<uint64_t>(1.0 / 3.0)) == 0x3EAAAAABu);
     // A per-picture step (KnownBuild::frame_steps): trunc as ftrc at the game's rate; drawn twice as
     // often, trunc(2x) shared out, 16 then 17 for the race clock's 1000 / 60 (the game's 33); at

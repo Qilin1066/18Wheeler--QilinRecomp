@@ -53,3 +53,7 @@
 
 - Initialise the PowerVR punch-through threshold so transparent tree texels leave the scene visible.
 - Complete the first Factory I parking stop in the Windows smoke replay and capture the result.
+
+### Shared runtime fixes from Toy Commander and Metropolis Street Racer
+
+- SH-4 FTRC: a NaN converts to 0x80000000, as the console does (Metropolis Street Racer 9611f55); the QEMU reference build keeps its own answer.
