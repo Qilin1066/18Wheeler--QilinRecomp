@@ -262,6 +262,8 @@ void texture_block(uint32_t a, const uint8_t* data, unsigned n) { vram_block(tex
 }  // namespace
 
 void map_pvr() {
+    // The reset threshold accepts only fully opaque punch-through texels.
+    reg(kPtAlphaRef) = 0xFFu;
     rt::map({kLo, kHi, "PowerVR2 and system bus registers", read, write});
     // The retail configuration has no modem or optional G2 expansion attached.
     // Probes see the undriven bus and writes have no receiver.

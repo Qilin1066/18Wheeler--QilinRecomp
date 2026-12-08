@@ -22,8 +22,8 @@ switch ($Mode) {
         $frames = @(480, 720, 1020, 1440, 2400)
     }
     Parking {
-        $presses = "$start,down@500,a@575,a@735,a@950,rt=210@1100+800,stick-x=165@1380+28"
-        $frames = @(600, 840, 1200, 1440, 1800)
+        $presses = "$start,down@500,a@575,a@735,a@950,rt@1100+262,lt@1362+225"
+        $frames = @(600, 840, 1200, 1430, 1550, 1670)
     }
     ScoreAttack {
         $presses = "$start,down@500-530/30,a@575,a@735,a@950,rt@1120+1600"

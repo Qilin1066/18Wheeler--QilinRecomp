@@ -48,3 +48,8 @@
 ### Disc compatibility
 
 - Fix GD-ROM CHD track offsets for images with inter-track gaps and four-frame alignment.
+
+### Gameplay verification
+
+- Initialise the PowerVR punch-through threshold so transparent tree texels leave the scene visible.
+- Complete the first Factory I parking stop in the Windows smoke replay and capture the result.
