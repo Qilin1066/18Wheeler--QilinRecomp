@@ -230,6 +230,12 @@ bool Cfg::resolve_indexed_table(uint32_t at, JumpTable& out) const {
             return false;
         cmp_at = accept_at - 2;
     }
+    // Scheduled moves can sit between the compare and the branch.
+    for (unsigned i = 0; i < 2; ++i) {
+        const Insn scheduled = insn(cmp_at);
+        if ((scheduled.op != Op::mov_l_pc && scheduled.op != Op::mov) || scheduled.n() == selector) break;
+        cmp_at -= 2;
+    }
     const Insn cmp = insn(cmp_at);
     const unsigned limit_reg = cmp.m();
     if ((cmp.op != Op::cmp_hi && cmp.op != Op::cmp_hs) || cmp.n() != selector || limit_reg == selector) return false;
@@ -257,6 +263,31 @@ bool Cfg::resolve_indexed_table(uint32_t at, JumpTable& out) const {
         if (!in.valid() || (sh4::spec(in.op).flags & sh4::kBranch) || (sh4::gpr_writes(in) & (1u << limit_reg))) return false;
     }
     return false;
+}
+
+bool Cfg::resolve_branch_table(uint32_t at, JumpTable& out) const {
+    if (at < boot_.base() + 4) return false;
+    const Insn mask = insn(at - 4), scale = insn(at - 2);
+    const uint32_t table = at + 4;
+    uint32_t count = 0;
+    if (insn(at).n() == 0 && mask.op == Op::and_imm && scale.op == Op::shll2 && scale.n() == 0) {
+        count = mask.imm8() + 1;
+    } else if (build_) {
+        const auto known = std::ranges::find(build_->branch_tables, table, &CodeTableRange::address);
+        if (known != build_->branch_tables.end()) count = known->count;
+    }
+    if (count < 2 || (count & (count - 1)) != 0 || !boot_.mapped(table, count * 4)) return false;
+    out = {at, table, {}, 0};
+    bool branches = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t entry = table + 4 * i;
+        if (insn(entry + 2).op != Op::nop) return false;
+        const Insn first = insn(entry);
+        if (first.op == Op::bra && in_image(first.branch_target(entry))) branches = true;
+        else if (first.op != Op::nop) return false;
+        out.targets.push_back(entry);
+    }
+    return branches;
 }
 
 bool Cfg::resolve_address_table(uint32_t at, JumpTable& out) const {
@@ -288,7 +319,8 @@ Function Cfg::explore(uint32_t start, uint32_t bound) const {
     Function f;
     f.start = start;
     f.bound = bound;
-    f.arbitrary_fp_entry = build_ && start == build_->interrupt_entry;
+    f.arbitrary_fp_entry = build_ &&
+        (start == build_->interrupt_entry || std::ranges::contains(build_->dynamic_fp_entries, start));
 
     struct Edge {
         uint32_t pc;
@@ -529,9 +561,18 @@ Function Cfg::explore(uint32_t start, uint32_t bound) const {
                     if (record) f.tails[pc] = target;
                     leaves(pc, after, record);
                     const auto [fp, known] = exit_of(target);
+                    if (build_) {
+                        for (const auto& call : build_->jump_returns) {
+                            if (call.jump != pc) continue;
+                            if (record) f.jump_returns[pc] = call.resume;
+                            edge(call.resume, after_call(target));
+                            return;
+                        }
+                    }
                     exits(fp, known, record);
                 }
-            } else if (in.op == Op::braf && !constant(in.n()) && (resolve_table(pc, table) || resolve_indexed_table(pc, table))) {
+            } else if (in.op == Op::braf && !constant(in.n()) &&
+                       (resolve_table(pc, table) || resolve_indexed_table(pc, table) || resolve_branch_table(pc, table))) {
                 State s = after;
                 s.forget(static_cast<uint16_t>(1u | 1u << insn(pc - 2).m()));
                 for (const uint32_t t : table.targets) edge(t, s);
@@ -945,6 +986,9 @@ void Cfg::run() {
     if (build_) {
         if (build_->interrupt_entry) add_start(build_->interrupt_entry, Origin::Entry);
         for (const uint32_t entry : build_->extra_entries) add_start(entry, Origin::Entry);
+        for (const auto& table : build_->callback_tables)
+            for (uint32_t i = 0; i < table.count; ++i)
+                add_start(guest_code_address(boot_.u32(table.address + i * 4)), Origin::Entry);
     }
     const auto seed = [&] { return seed_literals() || seed_data_pointers() || seed_gaps() || seed_stubs(); };
     for (;;) {

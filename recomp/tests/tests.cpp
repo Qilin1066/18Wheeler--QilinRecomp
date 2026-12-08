@@ -315,16 +315,17 @@ void test_cfg() {
     const auto& fns = cfg.functions();
     CHECK(fns.size() == 5);
     {
-        // The unsigned compare rejects selectors beyond the signed byte table.
-        const BootFile byte_switch = program({0xE103, 0x3216, 0x890B, 0xC702, 0x022C, 0x0223, 0x0009, 0x0009,
-                                               0x0806, 0x0E0A, 0xE001, 0xE002, 0xE003, 0x0009, 0xE004, 0x000B, 0x0009});
+        // The compare bounds the signed byte table across two scheduled literal loads.
+        const BootFile byte_switch = program({0xE103, 0x3216, 0xD308, 0xD408, 0x890B, 0xC702, 0x022C, 0x0223,
+                                               0x0009, 0x0009, 0x0806, 0x0E0A, 0xE001, 0xE002, 0xE003, 0x0009,
+                                               0xE004, 0x000B, 0x0009, 0x0009, 0x1234, 0x5678});
         Cfg byte_cfg(byte_switch);
         byte_cfg.run();
         const Function& fn = byte_cfg.functions().at(B);
         CHECK(fn.jtabs.size() == 1);
         if (fn.jtabs.size() == 1) {
-            CHECK(fn.jtabs[0].entry == 1 && fn.jtabs[0].table == B + 0x10);
-            CHECK(fn.jtabs[0].targets == std::vector<uint32_t>({B + 0x14, B + 0x16, B + 0x18, B + 0x1C}));
+            CHECK(fn.jtabs[0].entry == 1 && fn.jtabs[0].table == B + 0x14);
+            CHECK(fn.jtabs[0].targets == std::vector<uint32_t>({B + 0x18, B + 0x1A, B + 0x1C, B + 0x20}));
         }
         CHECK(Lifter(byte_cfg).lift(fn).ok);
     }
@@ -342,6 +343,19 @@ void test_cfg() {
             CHECK(fn.jtabs[0].targets == std::vector<uint32_t>({B, B + 0x22, B + 0x24}));
         }
         CHECK(Lifter(word_cfg).lift(fn).ok);
+    }
+    {
+        const BootFile branches = program({0xC901, 0x4008, 0x0023, 0x0009, 0xA002, 0x0009, 0xA003, 0x0009,
+                                            0xE005, 0x000B, 0x0009, 0xE006, 0x000B, 0x0009});
+        Cfg branch_cfg(branches);
+        branch_cfg.run();
+        const Function& fn = branch_cfg.functions().at(B);
+        CHECK(fn.jtabs.size() == 1);
+        if (fn.jtabs.size() == 1) {
+            CHECK(fn.jtabs[0].entry == 0 && fn.jtabs[0].table == B + 8);
+            CHECK(fn.jtabs[0].targets == std::vector<uint32_t>({B + 8, B + 12}));
+        }
+        CHECK(Lifter(branch_cfg).lift(fn).ok);
     }
     {
         std::vector<uint8_t> bytes(0xA0);

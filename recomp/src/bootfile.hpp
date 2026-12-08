@@ -62,6 +62,16 @@ struct FunctionRange {
     uint32_t end;
 };
 
+struct CodeTableRange {
+    uint32_t address;
+    uint32_t count;
+};
+
+struct JumpReturn {
+    uint32_t jump;
+    uint32_t resume;
+};
+
 // Programs recognised by their original SHA-256.
 struct KnownBuild {
     std::string_view sha256;
@@ -89,7 +99,11 @@ struct KnownBuild {
     std::span<const uint32_t> extra_entries = {};
     bool variable_fp_bank = false;  // calls may enter with either register bank selected
     uint32_t interrupt_entry = 0;   // receives the interrupted code's FPSCR
+    std::span<const uint32_t> dynamic_fp_entries = {};  // shared helpers using their caller's FPSCR
     std::span<const FunctionRange> function_ranges = {};
+    std::span<const CodeTableRange> callback_tables = {};
+    std::span<const CodeTableRange> branch_tables = {};
+    std::span<const JumpReturn> jump_returns = {};
     uint32_t sound_driver_offset = 0;  // ARM program embedded in this boot file
     uint32_t sound_driver_size = 0;
 };

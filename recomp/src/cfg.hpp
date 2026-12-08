@@ -69,7 +69,7 @@ struct JumpTable {
     uint32_t at = 0;                // the braf (or jmp)
     uint32_t table = 0;             // table address
     std::vector<uint32_t> targets;  // in index order
-    uint32_t entry = 2;             // bytes per entry: signed braf offset or 32-bit absolute jmp address
+    uint32_t entry = 2;             // data bytes per entry, zero for an executable branch table
     uint32_t end() const { return table + entry * static_cast<uint32_t>(targets.size()); }
 };
 
@@ -91,7 +91,7 @@ struct Function {
     uint32_t bound = 0;             // next known start (or the image's end) when explored
     uint32_t end = 0;               // one past the highest reachable instruction
     Origin origin = Origin::Call;
-    bool arbitrary_fp_entry = false;  // asynchronous exception entry
+    bool arbitrary_fp_entry = false;  // FPSCR is inherited from the interrupted code or caller
     std::vector<uint32_t> insns;    // reachable instruction addresses, sorted (delay slots included)
     std::set<uint32_t> slots;       // those that are delay slots
     std::set<uint32_t> leaders;     // basic-block starts
@@ -99,6 +99,7 @@ struct Function {
     std::set<uint32_t> movas;       // addresses `mova` takes that aren't jump tables
     std::map<uint32_t, uint32_t> calls;     // call site -> target (bsr, or jsr/bsrf with a constant operand)
     std::map<uint32_t, uint32_t> tails;     // branch or jump site -> target in another function
+    std::map<uint32_t, uint32_t> jump_returns; // jump site -> in-function resume address from manually prepared PR
     uint32_t falls_into = 0;        // next function that execution runs into, if any
     std::vector<uint32_t> icalls;   // jsr/bsrf through a register that isn't constant: indirect calls
     std::vector<uint32_t> itails;   // jmp/braf likewise: indirect tail calls, or a jump table not recognised
@@ -217,6 +218,7 @@ private:
     void find_suspects();
     bool resolve_table(uint32_t at, JumpTable& out) const;
     bool resolve_indexed_table(uint32_t at, JumpTable& out) const;
+    bool resolve_branch_table(uint32_t at, JumpTable& out) const;
     // A table of absolute addresses jumped through: mov.l Ltab,rT; mov.l @(r0,rT),rT; [one
     // instruction]; jmp @rT, its entries pointing just after the jmp, before the table (the C
     // library's unrolled copies, entered part-way: Duff's device).

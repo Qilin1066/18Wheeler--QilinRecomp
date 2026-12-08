@@ -11,3 +11,5 @@ The native Windows build has reached PowerVR setup, cleared video RAM and passed
 The game uploads its first ARM sound driver from offset `0x1AD9C4` of `1ST_READ.BIN`. The upload is `0xF7C8` bytes and identifies itself as AM2 version 1.78h. `qilin armlift` uses that boot-file range and scans the driver's command tables for indirect jump targets. The AICA reset release starts the lifted driver after verifying that the bytes in sound RAM match the build. The Qilin launcher runs this ARM lift after the SH-4 lift.
 
 Katana starts and resumes tasks with its context save routine at `0x8C195144` and restore routine at `0x8C1950D0`. The lifter records the save sites, and the runtime resolves physical-address aliases when deciding which task or frame to resume.
+
+The Windows Vulkan build renders the Sega and CRI logos, the 3D truck-selection screen, and the opening Key West race. Scripted throttle input accelerated the truck to 51 km/h in the first race. The renderer dispatches through address tables and executable SH-4 branch slots. Its hand-written submission functions install local return addresses so a final jump can return through their own epilogues.

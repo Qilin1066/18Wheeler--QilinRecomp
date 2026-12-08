@@ -18,13 +18,31 @@ constexpr uint32_t kRetailEntries[] = {
     0x8C020000u, 0x8C06F000u, 0x8C1361A0u, 0x8C1361A2u, 0x8C137290u, 0x8C137292u,
     0x8C14DF68u, 0x8C14E210u,
 };
+constexpr uint32_t kRetailDynamicFp[] = {0x8C13E0E0u};
 // The unsigned byte switch at 0x8C1946AC and the common epilogue belong to the same function.
 constexpr FunctionRange kRetailRanges[] = {{0x8C1941E0u, 0x8C19484Au}};
+// Rendering commands, their six-entry vertex emitters, and race object callbacks.
+constexpr CodeTableRange kRetailCallbacks[] = {
+    {0x8C13F360u, 64}, {0x8C140D74u, 6}, {0x8C1410F8u, 6}, {0x8C141534u, 6}, {0x8C141934u, 6},
+    {0x8C141CD8u, 6}, {0x8C1420BCu, 6}, {0x8C1424B4u, 6}, {0x8C1427F4u, 6},
+    {0x8C1EB410u, 6}, {0x8C1F4B60u, 170}, {0x8C1F7924u, 5},
+};
+// Hand-written branch tables whose index is scaled in a preceding delay slot.
+constexpr CodeTableRange kRetailBranches[] = {
+    {0x8C136DAEu, 8}, {0x8C137EEEu, 8}, {0x8C138CB4u, 8}, {0x8C13972Eu, 8},
+};
+// These routines stack their own epilogue addresses in PR's slot before their command loops.
+constexpr JumpReturn kRetailJumpReturns[] = {
+    {0x8C13F0C0u, 0x8C13F0FCu},
+    {0x8C13FEA0u, 0x8C13FED8u},
+};
 constexpr std::array<KnownBuild, 1> kKnownBuilds{{
     {.sha256 = "0cc3b6eae916cf98482f6effc7bf2964dfcd44ae9c2dc91c16e059185324f806",
      .file = "1ST_READ.BIN", .product_number = "MK-5106450", .version = "V1.700",
      .title = "18 Wheeler: American Pro Trucker (Europe)", .setjmp = 0x8C195144u, .extra_entries = kRetailEntries, .variable_fp_bank = true,
-     .interrupt_entry = 0x8C0040D4u, .function_ranges = kRetailRanges,
+     .interrupt_entry = 0x8C0040D4u, .dynamic_fp_entries = kRetailDynamicFp,
+     .function_ranges = kRetailRanges, .callback_tables = kRetailCallbacks,
+     .branch_tables = kRetailBranches, .jump_returns = kRetailJumpReturns,
      .sound_driver_offset = 0x1AD9C4u, .sound_driver_size = 0xF7C8u},
 }};
 

@@ -146,6 +146,7 @@ private:
                 if (target <= table.at) loops_.insert(target);
             }
         }
+        for (const auto& [site, resume] : f_.jump_returns) targets_.insert(resume);
         // A constant jmp or braf back into the function (the CFG follows these as branches).
         for (const uint32_t pc : f_.insns) {
             const Insn in = cfg_.insn(pc);
@@ -609,7 +610,13 @@ private:
         }
         case Op::jmp: case Op::braf: {
             if (tail != f_.tails.end()) {
-                body += std::format("    {}{}\n", slot, leave(tail->second));
+                if (const auto resume = f_.jump_returns.find(pc); resume != f_.jump_returns.end()) {
+                    body += std::format("    {}{}{}{}(c); rt::returned_to(c, {}, {}); {}goto {};\n", slot,
+                                        mode_check_out(pc, tail->second), sync_out(), callee(pc, tail->second),
+                                        hex(resume->second), hex(pc), sync_in(), label(resume->second));
+                } else {
+                    body += std::format("    {}{}\n", slot, leave(tail->second));
+                }
                 return 0;
             }
             if (const auto j = f_.jumps.find(pc); j != f_.jumps.end()) {  // a constant jump inside the function
