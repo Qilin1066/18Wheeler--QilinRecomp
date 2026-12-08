@@ -76,6 +76,7 @@ write_game_txt() {
         printf 'identify={qilin} identify {input} --json --build {game:build}\n'
         printf 'step.1={qilin} extract {input} --file 1ST_READ.BIN --out {work}/disc\n'
         printf 'step.2={qilin} lift {work}/disc/1ST_READ.BIN --out {gen}\n'
+        printf 'step.3={qilin} armlift {work}/disc/1ST_READ.BIN --out {gen}\n'
         printf 'compile_memory_mb=%s\nbuild_space_mb=2048\ncache_mb=2048\nrun_args={input}\n' "$COMPILE_MEMORY_MB"
         printf 'compiler=%s\n' "$3"
         if [ -n "${4:-}" ]; then printf 'compiler_args=%s\n' "$4"; fi

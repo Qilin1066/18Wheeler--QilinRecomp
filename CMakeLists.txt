@@ -156,7 +156,7 @@ target_link_libraries(qilin_core PUBLIC qilin_disc PRIVATE qilin_warnings)
 qilin_tool(qilin_core)
 
 add_executable(qilin recomp/src/main.cpp)
-target_link_libraries(qilin PRIVATE qilin_core qilin_warnings)
+target_link_libraries(qilin PRIVATE qilin_core qilin_file_store qilin_warnings)
 qilin_tool(qilin)
 target_compile_definitions(qilin PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 
@@ -561,7 +561,7 @@ if(QILIN_HOST)
     # layers it calls and that call back into it (dreamcast_hw's calls into
     # game.cpp) link in any order. wheeler_game_archive is the same objects as an
     # archive, for the player kit's.
-    add_library(wheeler_game OBJECT wheeler/src/main.cpp wheeler/src/game.cpp
+    add_library(wheeler_game OBJECT wheeler/src/main.cpp wheeler/src/game.cpp wheeler/src/sound_cpu.cpp
         recomp/runtime/dispatch.cpp recomp/runtime/system.cpp recomp/runtime/bus.cpp)
     target_link_libraries(wheeler_game PUBLIC wheeler_port dreamcast_hw qilin_disc qilin_runtime qilin_platform
                                           SDL3::SDL3-static Threads::Threads PRIVATE qilin_warnings)
@@ -588,11 +588,16 @@ endif()
 
 # ---- Lifted code (optional): the output of `qilin lift`, which is derived
 # from the game and so lives outside the repository ----
-#   qilin lift disc/1ST_READ.BIN --out gen && cmake -B build -DQILIN_GEN_DIR=$PWD/gen
+#   qilin lift disc/1ST_READ.BIN --out gen
+#   qilin armlift disc/1ST_READ.BIN --out gen
+#   cmake -B build -DQILIN_GEN_DIR=$PWD/gen
 # qilin_difftest runs it against the original code (tools/difftest), with
 # memory accesses checked.
 set(QILIN_GEN_DIR "" CACHE PATH "qilin lift output directory")
 if(QILIN_GEN_DIR)
+    if(NOT EXISTS "${QILIN_GEN_DIR}/arm_table.cpp")
+        message(FATAL_ERROR "Run qilin armlift <disc>/1ST_READ.BIN --out ${QILIN_GEN_DIR} before building")
+    endif()
     file(GLOB QILIN_GEN_SOURCES CONFIGURE_DEPENDS "${QILIN_GEN_DIR}/*.cpp")
     add_library(qilin_gen_checked STATIC ${QILIN_GEN_SOURCES} recomp/runtime/dispatch.cpp recomp/runtime/system.cpp)
     target_include_directories(qilin_gen_checked PUBLIC "${QILIN_GEN_DIR}")

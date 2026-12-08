@@ -1,7 +1,6 @@
 #include "interrupts.hpp"
 
 #include <atomic>
-#include <bit>
 #include <chrono>
 #include <thread>
 
@@ -55,50 +54,32 @@ void raise_blanks() {
     }
 }
 
-// The level-4 interrupt: the system bus's normal events 12-20 enabled in
-// IML4 (0x005F6920) and its external events 0-3 enabled in 0x005F6924
-// (Shinobi's chains set the bits, chain.cpp), which Shinobi's level-4
-// handler takes: it acknowledges each and runs the handlers chained on its
-// event (0xA00 + 0x20 * (bit - 12); 0xB00 + 0x20 * bit). The Maple
-// driver's DMA-end handlers (event 0xA00) run there, bu's scheduler pass
-// among them, and the audio manager's handler of the sound chip's interrupt
-// (0xB20). Returns whether one was held back by IMASK.
+// Level-4 events remain asserted until the guest handler acknowledges them.
 bool level4(rt::Context& c) {
     for (int n = 0; n < 64; ++n) {
-        const uint32_t normal = pvr_register(0x005F6900u) & pvr_register(0x005F6920u) & 0x001FF000u;
-        const uint32_t external = pvr_register(0x005F6904u) & pvr_register(0x005F6924u) & 0xFu;
-        if (!normal && !external) return false;
+        const uint32_t normal = pvr_register(0x005F6900u) & pvr_register(0x005F6920u);
+        const uint32_t external = pvr_register(0x005F6904u) & pvr_register(0x005F6924u);
+        const uint32_t errors = pvr_register(0x005F6908u) & pvr_register(0x005F6928u);
+        if (!(normal | external | errors)) return false;
         if (((c.sr >> 4) & 15u) >= 4) return true;
-        if (normal) {
-            const unsigned bit = static_cast<unsigned>(std::countr_zero(normal));
-            set_pvr_register(0x005F6900u, 1u << bit);
-            game::raise_bus_event(c, 0xA00u + 0x20u * (bit - 12));
-        } else {
-            const unsigned bit = static_cast<unsigned>(std::countr_zero(external));
-            set_pvr_register(0x005F6904u, 1u << bit);
-            game::raise_bus_event(c, 0xB00u + 0x20u * bit);
-        }
+        game::system_bus_interrupt(c);
     }
     return false;
 }
 
 void service(rt::Context& c) {
     raise_blanks();
+    if (c.sr & rt::kSrBl) {
+        rt::g_irq_waiting = true;
+        return;
+    }
     rt::g_irq_waiting = false;
     for (int n = 0; n < 64 && level6_pending(); ++n) {
         if (((c.sr >> 4) & 15u) >= 6) {
             rt::g_irq_waiting = true;
             break;
         }
-        const uint32_t handler = game::interrupt_handler(0x224u);
-        if (handler == 0) {
-            rt::g_irq_waiting = true;
-            break;
-        }
-        const rt::Context saved = c;
-        c.sr = (c.sr & ~0xF0u) | 0x60u;
-        rt::call_guest(c, handler);
-        c = saved;
+        game::graphics_interrupt(c);
     }
     // Level 6 first, as the console's priorities have it; then level 4; then the timers.
     if (level4(c)) rt::g_irq_waiting = true;

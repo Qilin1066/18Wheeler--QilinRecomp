@@ -26,6 +26,7 @@
 #include "decoder.hpp"
 #include "drive.hpp"
 #include "romfont.hpp"
+#include "onchip.hpp"
 #include "rtc.hpp"
 #include "bus.hpp"
 #include "transfer.hpp"
@@ -275,7 +276,7 @@ void test_cfg() {
         /* 06 */ 0x000B,       // rts
         /* 08 */ 0x0009,       // nop
         /* 0a */ 0x0000,       // padding
-        /* 0c */ 0x0010, 0x8C01,
+        /* 0c */ 0x0010, 0x0C01,  // P0 alias of A
         /* 10 A */ 0x6043,     // mov r4,r0
         /* 12 */ 0xE103,       // mov #3,r1
         /* 14 */ 0x3012,       // cmp/hs r1,r0
@@ -294,13 +295,13 @@ void test_cfg() {
         /* 32 */ 0x432B,       // jmp @r3            (a tail call)
         /* 34 */ 0x0009,       // nop
         /* 36 */ 0x0000,       // padding
-        /* 38 */ 0x0040, 0x8C01,
+        /* 38 */ 0x0040, 0x0C01,  // P0 alias of C
         /* 3c */ 0x0000, 0x0000,
         /* 40 C */ 0xD201,     // mov.l 0x48,r2      (the address of D: a callback, never called here)
         /* 42 */ 0x000B,       // rts
         /* 44 */ 0x0009,       // nop
         /* 46 */ 0x0000,
-        /* 48 */ 0x0050, 0x8C01,
+        /* 48 */ 0x0050, 0x0C01,  // P0 alias of D
         /* 4c */ 0x0000, 0x0000,
         /* 50 D */ 0x000B,     // rts
         /* 52 */ 0x0009,       // nop
@@ -313,6 +314,58 @@ void test_cfg() {
     cfg.run();
     const auto& fns = cfg.functions();
     CHECK(fns.size() == 5);
+    {
+        // The unsigned compare rejects selectors beyond the signed byte table.
+        const BootFile byte_switch = program({0xE103, 0x3216, 0x890B, 0xC702, 0x022C, 0x0223, 0x0009, 0x0009,
+                                               0x0806, 0x0E0A, 0xE001, 0xE002, 0xE003, 0x0009, 0xE004, 0x000B, 0x0009});
+        Cfg byte_cfg(byte_switch);
+        byte_cfg.run();
+        const Function& fn = byte_cfg.functions().at(B);
+        CHECK(fn.jtabs.size() == 1);
+        if (fn.jtabs.size() == 1) {
+            CHECK(fn.jtabs[0].entry == 1 && fn.jtabs[0].table == B + 0x10);
+            CHECK(fn.jtabs[0].targets == std::vector<uint32_t>({B + 0x14, B + 0x16, B + 0x18, B + 0x1C}));
+        }
+        CHECK(Lifter(byte_cfg).lift(fn).ok);
+    }
+    {
+        // The accepted path copies and doubles the selector. The first case loops back.
+        const BootFile word_switch = program({0xE102, 0x3916, 0x8B01, 0xA00D, 0x0009, 0x6293, 0xC702, 0x322C,
+                                               0x012D, 0x0123, 0x0009, 0x0009, 0xFFEA, 0x000C, 0x000E, 0x0009,
+                                               0xE001, 0xE002, 0xE000, 0x000B, 0x0009});
+        Cfg word_cfg(word_switch);
+        word_cfg.run();
+        const Function& fn = word_cfg.functions().at(B);
+        CHECK(fn.jtabs.size() == 1);
+        if (fn.jtabs.size() == 1) {
+            CHECK(fn.jtabs[0].entry == 2 && fn.jtabs[0].table == B + 0x18);
+            CHECK(fn.jtabs[0].targets == std::vector<uint32_t>({B, B + 0x22, B + 0x24}));
+        }
+        CHECK(Lifter(word_cfg).lift(fn).ok);
+    }
+    {
+        std::vector<uint8_t> bytes(0xA0);
+        const auto put = [&](size_t offset, uint16_t word) {
+            bytes[offset] = static_cast<uint8_t>(word);
+            bytes[offset + 1] = static_cast<uint8_t>(word >> 8);
+        };
+        const uint16_t code[] = {0xE101, 0x6233, 0x7201, 0x3216, 0x8946, 0xC702, 0x012C, 0x611C,
+                                 0x0123, 0x0009, 0x8884};
+        for (size_t i = 0; i < std::size(code); ++i) put(i * 2, code[i]);
+        put(0x98, 0x000B), put(0x9A, 0x0009);
+        put(0x9C, 0x000B), put(0x9E, 0x0009);
+        const auto boot_unsigned = BootFile::parse(bytes);
+        CHECK(boot_unsigned.has_value());
+        if (boot_unsigned) {
+            Cfg unsigned_cfg(*boot_unsigned);
+            unsigned_cfg.run();
+            const Function& fn = unsigned_cfg.functions().at(B);
+            CHECK(fn.jtabs.size() == 1);
+            if (fn.jtabs.size() == 1)
+                CHECK(fn.jtabs[0].targets == std::vector<uint32_t>({B + 0x98, B + 0x9C}));
+            CHECK(Lifter(unsigned_cfg).lift(fn).ok);
+        }
+    }
     if (fns.size() == 5) {
         const auto origin = [&](uint32_t a) { return fns.contains(B + a) ? fns.at(B + a).origin : Origin::Gap; };
         CHECK(fns.contains(B) && origin(0x00) == Origin::Entry);
@@ -764,6 +817,7 @@ void test_lifter() {
         c6.run();
         const LiftResult e = Lifter(c6).lift(c6.functions().at(B));
         CHECK(e.ok && e.code.contains("const uint32_t ret = c.spc; QILIN_OUT rt::set_sr(c, c.ssr, 0x8c010000u); QILIN_IN"));
+        CHECK(e.code.contains("rt::exception_return(c, 0x8c010000u, ret)"));
     }
 
     // ---- the guest address space: main RAM at all sixteen of its addresses ----
@@ -1034,11 +1088,11 @@ void test_floating_point() {
 }
 
 void test_lifter_floating_point() {
-    const auto lift = [](std::initializer_list<unsigned> words) {
+    const auto lift = [](std::initializer_list<unsigned> words, bool variable_fp_bank = false) {
         const BootFile image = program(words);
         Cfg cfg(image);
         cfg.run();
-        return Lifter(cfg).lift(cfg.functions().at(0x8C010000u));
+        return Lifter(cfg, 0, {}, {}, variable_fp_bank).lift(cfg.functions().at(0x8C010000u));
     };
     // Single precision in the entry mode.
     const LiftResult single = lift({0xF210, 0xF225, 0x000B, 0x0009});  // fadd fr1,fr2 ; fcmp/gt fr2,fr2 ; rts ; nop
@@ -1062,6 +1116,19 @@ void test_lifter_floating_point() {
     // frchg: the banks swap. frchg ; fmov fr1,fr0 ; frchg ; rts ; nop
     const LiftResult banks = lift({0xFBFD, 0xF01C, 0xFBFD, 0x000B, 0x0009});
     CHECK(banks.ok && banks.code.contains("c.fr[1][0] = c.fr[1][1];") && banks.code.contains("c.fpscr ^= rt::kFpscrFr;"));
+    const LiftResult runtime_banks = lift({0xF3FD, 0xF52C, 0xF3FD, 0x000B, 0x0009}, true);
+    CHECK(runtime_banks.ok && runtime_banks.code.contains("c.fr[c.fpscr >> 21 & 1u][2]") &&
+          runtime_banks.code.contains("c.fr[1u ^ (c.fpscr >> 21 & 1u)][4]"));
+    rt::g_fp_call_mask = 3;
+    rt::expect_fp_mode(rt::kFpscrFr, 0, 0x8C010002u);
+    bool size_stopped = false;
+    try {
+        rt::expect_fp_mode(rt::kFpscrFr | rt::kFpscrSz, 0, 0x8C010002u);
+    } catch (const rt::Stop& stop) {
+        size_stopped = stop.kind == rt::Stop::Unsupported;
+    }
+    rt::g_fp_call_mask = 7;
+    CHECK(size_stopped);
     // fipr, ftrv, fsca, fmac.
     const LiftResult vector = lift({0xF4ED, 0xF9FD, 0xF2FD, 0xF21E, 0x000B, 0x0009});
     CHECK(vector.ok);
@@ -1430,7 +1497,7 @@ constexpr uint32_t kSite = 0x8C000108u, kSp = 0x8C00F000u;
 int middle_done = 0;
 void inner(rt::Context& c) {
     c.r[15] = kSp;
-    c.ret = kSite;  // longjmp: back to setjmp's caller
+    c.ret = kSite & 0x1FFFFFFFu;  // Katana may return via the physical alias
 }
 void middle(rt::Context& c) {
     c.r[15] = kSp - 64;
@@ -1650,12 +1717,19 @@ void test_arm_lifter_jumps() {
         0xE1A040A4u,  // 58 mov r4, r4, lsr #1
         0xE5854034u,  // 5c str r4, [r5, #0x34]
         0xE1A0F00Eu,  // 60 mov pc, lr
+        0x00000068u,  // 64 absolute dispatch table
+        0xE92D8000u,  // 68 stmdb sp!, {pc}
+        0xE1A00000u,  // 6c nop
+        0xEA000000u,  // 70 b 0x78
+        0xE1A0F00Eu,  // 74 mov pc, lr
+        0xE8BD8000u,  // 78 ldmia sp!, {pc}
     };
     qilin::arm::Image image;
     for (const uint32_t w : words)
         for (int b = 0; b < 4; ++b) image.bytes.push_back(static_cast<uint8_t>(w >> (8 * b)));
     qilin::arm::ArmLifter lifter(image);
-    lifter.run();
+    constexpr qilin::arm::DispatchTable dispatch[] = {{0x64, 1, false}};
+    lifter.run(dispatch);
     const auto& fns = lifter.functions();
     CHECK(fns.contains(0x00) && fns.contains(0x04));
     if (!fns.contains(0x00) || !fns.contains(0x04)) return;
@@ -1666,6 +1740,11 @@ void test_arm_lifter_jumps() {
     const std::string code = lifter.emit(fns.at(0x00));
     CHECK(code.contains("switch (r) { case 0x0000002cu: goto L_00002c; "));
     CHECK(code.contains("default: rt::stop(rt::Stop::BadJump, 0x00000028u, r); }"));
+    CHECK(fns.contains(0x68) && fns.contains(0x78));
+    if (fns.contains(0x68)) {
+        CHECK(fns.at(0x68).insns.contains(0x74));
+        CHECK(lifter.emit(fns.at(0x68)).contains("arm_000078(c); rt::returned_to(c, 0x00000074u, 0x00000070u);"));
+    }
 }
 
 // The font served in place of the boot ROM's: the scaling, and the layout the game's library reads.
@@ -1892,7 +1971,60 @@ void test_rtc() {
     rt::unmap_all();
 }
 
+void test_tlb_arrays() {
+    namespace rt = qilin::rt;
+    wheeler::map_onchip();
+    constexpr uint32_t pteh = 0xFF000000u, ptel = 0xFF000004u, ptea = 0xFF000034u;
+    constexpr uint32_t mmucr = 0xFF000010u;
+    constexpr uint32_t page = 0x0C10400Du, data = 0x0C2081F4u;
+    constexpr uint32_t address = 0xF6001700u, low = 0xF7001700u, assist = 0xF7801700u;
+    rt::bus_write(pteh, page, 4);
+    rt::bus_write(ptel, data, 4);
+    rt::bus_write(ptea, 7, 4);
+    rt::bus_write(mmucr, 23u << 10, 4);
+    rt::Context c{};
+    c.sr = 0;
+    bool stopped = false;
+    try {
+        rt::ldtlb(c, 0x8C000100u);
+    } catch (const rt::Stop& stop) {
+        stopped = stop.kind == rt::Stop::Unsupported && stop.pc == 0x8C000100u;
+    }
+    CHECK(stopped && rt::bus_read(low, 4) == 0);
+    c.sr = 0x40000000u;
+    rt::ldtlb(c, 0x8C000100u);
+    CHECK(rt::bus_read(address, 4) == (page | 0x300u));
+    CHECK(rt::bus_read(low, 4) == data);
+    CHECK(rt::bus_read(assist, 4) == 7);
+    CHECK(rt::bus_read(0xF7001800u, 4) == 0);
+    rt::bus_write(address, page, 4);
+    CHECK(rt::bus_read(low, 4) == (data & ~0x104u));
+    rt::bus_write(low, data, 4);
+    rt::bus_write(0xF3000200u, 0x0C009190u, 4);
+    CHECK(rt::bus_read(0xF2000200u, 4) == 0x100u);
+    rt::bus_write(mmucr, (23u << 10) | 4u, 4);
+    CHECK(rt::bus_read(mmucr, 4) == 23u << 10);
+    CHECK(rt::bus_read(low, 4) == (data & ~0x100u));
+    CHECK(rt::bus_read(0xF2000200u, 4) == 0);
+    rt::g_load_tlb = nullptr;
+    rt::unmap_all();
+}
+
+void test_interrupt_unblock() {
+    namespace rt = qilin::rt;
+    rt::Context c{};
+    c.sr = rt::kSrMd | rt::kSrBl;
+    rt::g_irq_waiting = true;
+    rt::g_irq_pending.store(false);
+    rt::set_sr(c, rt::kSrMd, 0x8C000100u);
+    CHECK(rt::g_irq_pending.load());
+    rt::g_irq_waiting = false;
+    rt::g_irq_pending.store(false);
+}
+
 int main() {
+    test_tlb_arrays();
+    test_interrupt_unblock();
     test_rtc();
     test_sha256();
     test_decoder();

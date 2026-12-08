@@ -57,6 +57,11 @@ struct IpBin {
     static std::expected<IpBin, std::string> parse(std::span<const uint8_t> data);
 };
 
+struct FunctionRange {
+    uint32_t entry;
+    uint32_t end;
+};
+
 // Programs recognised by their original SHA-256.
 struct KnownBuild {
     std::string_view sha256;
@@ -80,6 +85,13 @@ struct KnownBuild {
     // Functions the port wraps: qilin lift keeps each lifted, as <name>_body, and makes the
     // function a call to the port's wrapper with it (rt::wrapped), which decides when it runs.
     std::span<const uint32_t> wrapped = {};
+    // Entrypoints reached through firmware transfers and indirect callbacks where the CFG has no edge.
+    std::span<const uint32_t> extra_entries = {};
+    bool variable_fp_bank = false;  // calls may enter with either register bank selected
+    uint32_t interrupt_entry = 0;   // receives the interrupted code's FPSCR
+    std::span<const FunctionRange> function_ranges = {};
+    uint32_t sound_driver_offset = 0;  // ARM program embedded in this boot file
+    uint32_t sound_driver_size = 0;
 };
 const KnownBuild* known_build(std::string_view sha256_hex);
 std::span<const KnownBuild> known_builds();
@@ -100,10 +112,14 @@ public:
 
     uint32_t base() const { return base_; }
     uint32_t entry() const { return kBootFileAddress; }
+    uint32_t relocated_end() const { return relocated_end_; }
     uint32_t end() const { return base() + static_cast<uint32_t>(image_.size()); }
     std::span<const uint8_t> image() const { return image_; }
     std::span<const uint8_t> file_image() const { return image().subspan(kBootFileAddress - base()); }
-    bool mapped(uint32_t a, uint32_t n = 1) const { return a >= base() && uint64_t(a) + n <= end(); }
+    bool mapped(uint32_t a, uint32_t n = 1) const {
+        const uint64_t limit = uint64_t(a) + n;
+        return a >= kBootFileAddress ? limit <= end() : a >= base() && limit <= relocated_end_;
+    }
 
     // Little-endian reads at guest addresses.
     uint8_t u8(uint32_t a) const;
@@ -112,6 +128,7 @@ public:
 
 private:
     uint32_t base_ = kBootFileAddress;
+    uint32_t relocated_end_ = kBootFileAddress;
     std::vector<uint8_t> image_;
 };
 

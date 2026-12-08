@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <map>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -22,7 +23,7 @@ struct Image {
     uint32_t u32(uint32_t a) const {
         return uint32_t(bytes[a]) | uint32_t(bytes[a + 1]) << 8 | uint32_t(bytes[a + 2]) << 16 | uint32_t(bytes[a + 3]) << 24;
     }
-    static Image of_driver(const std::vector<uint8_t>& file);
+    static Image of_driver(std::span<const uint8_t> file);
 };
 
 struct ArmFunction {
@@ -34,10 +35,16 @@ struct ArmFunction {
     std::vector<uint32_t> bad;             // reached a word that isn't an instruction this core runs
 };
 
+struct DispatchTable {
+    uint32_t base;
+    uint32_t count;
+    bool relative_words;  // unsigned 16-bit displacements from base, or absolute 32-bit addresses
+};
+
 class ArmLifter {
 public:
     explicit ArmLifter(Image image) : image_(std::move(image)) {}
-    void run();
+    void run(std::span<const DispatchTable> dispatch = {});
     const std::map<uint32_t, ArmFunction>& functions() const { return funcs_; }
     const std::set<uint32_t>& literals() const { return literals_; }
     // One function as C++ (namespace qilin::armgen).
@@ -46,6 +53,7 @@ public:
 private:
     ArmFunction explore(uint32_t start);
     bool is_call_jump(uint32_t pc) const;  // a pc write after `mov lr, pc`: a call through a register
+    bool is_stack_call(uint32_t pc) const;
     // A jump through a table of branch instructions, as the driver writes them: `add pc, pc,
     // rN, lsl #2`, or `add rP, pc, #k` then `add rT, rP, rN` (or `add pc, rP, rN`) and `mov pc,
     // rT`. The targets (the table's branches' own addresses), or none. `add pc, rP, rI` into

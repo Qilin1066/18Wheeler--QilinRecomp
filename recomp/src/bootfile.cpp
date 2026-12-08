@@ -12,9 +12,20 @@ namespace qilin {
 
 namespace {
 
+// The bootstrap handoff, post-logo callback, and
+// the rendering callbacks loaded through the tables near 0x8C134330 and 0x8C14DE20.
+constexpr uint32_t kRetailEntries[] = {
+    0x8C020000u, 0x8C06F000u, 0x8C1361A0u, 0x8C1361A2u, 0x8C137290u, 0x8C137292u,
+    0x8C14DF68u, 0x8C14E210u,
+};
+// The unsigned byte switch at 0x8C1946AC and the common epilogue belong to the same function.
+constexpr FunctionRange kRetailRanges[] = {{0x8C1941E0u, 0x8C19484Au}};
 constexpr std::array<KnownBuild, 1> kKnownBuilds{{
-    {"0cc3b6eae916cf98482f6effc7bf2964dfcd44ae9c2dc91c16e059185324f806", "1ST_READ.BIN", "MK-5106450", "V1.700",
-     "18 Wheeler: American Pro Trucker (Europe)"},
+    {.sha256 = "0cc3b6eae916cf98482f6effc7bf2964dfcd44ae9c2dc91c16e059185324f806",
+     .file = "1ST_READ.BIN", .product_number = "MK-5106450", .version = "V1.700",
+     .title = "18 Wheeler: American Pro Trucker (Europe)", .setjmp = 0x8C195144u, .extra_entries = kRetailEntries, .variable_fp_bank = true,
+     .interrupt_entry = 0x8C0040D4u, .function_ranges = kRetailRanges,
+     .sound_driver_offset = 0x1AD9C4u, .sound_driver_size = 0xF7C8u},
 }};
 
 std::unexpected<std::string> fail(std::string message) { return std::unexpected(std::move(message)); }
@@ -114,6 +125,7 @@ std::expected<BootFile, std::string> BootFile::parse(std::span<const uint8_t> fi
         // and relocated addresses in the analysis image so PC-relative references lift correctly.
         constexpr uint32_t source = 0x8C010100u, destination = 0x8C004000u, end = 0x8C006060u;
         boot.base_ = destination;
+        boot.relocated_end_ = end;
         boot.image_.resize(kBootFileAddress - destination);
         std::ranges::copy(file.subspan(source - kBootFileAddress, end - destination), boot.image_.begin());
     }

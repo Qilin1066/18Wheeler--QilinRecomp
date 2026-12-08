@@ -163,12 +163,12 @@ void fatal(const char* format, ...) {
     if (std::FILE* f = log_file()) {
         va_list again;
         va_copy(again, args);
-        std::fputs("msr: ", f);
+        std::fputs("wheeler: ", f);
         std::vfprintf(f, format, again);
         std::fputc('\n', f);
         va_end(again);
     }
-    std::fputs("msr: ", stderr);
+    std::fputs("wheeler: ", stderr);
     std::vfprintf(stderr, format, args);
     std::fputc('\n', stderr);
     va_end(args);

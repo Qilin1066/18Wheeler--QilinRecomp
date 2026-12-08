@@ -18,6 +18,7 @@
 
 #include "aica.hpp"
 #include "bios.hpp"
+#include "bootfile.hpp"
 #include "drive.hpp"
 #include "game.hpp"
 #include "gdrom.hpp"
@@ -39,6 +40,7 @@
 #include "qilin/host/vulkan.hpp"
 #include "sha256.hpp"
 #include "system.hpp"
+#include "sound_cpu.hpp"
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -65,6 +67,11 @@ constexpr uint32_t kIpBin = 0x8C008000u;     // where the boot ROM loads IP.BIN
 constexpr uint32_t kProgram = 0x8C010000u;   // where the game is loaded and entered
 constexpr uint32_t kStackTop = 0x8C00F400u;  // r15 on entry: start-up paints the stack below it
 constexpr uint32_t kRamEnd = 0x8D000000u;
+constexpr uint32_t kBootstrapHandoff = 0x8C004410u;
+constexpr uint32_t kGameEntry = 0x0C020000u;
+constexpr uint32_t kGameStackTop = 0x0D000000u;
+
+struct BootHandoff {};
 
 // The game's image and IP.BIN in RAM, and RAM above the image cleared, as on a first start. Low
 // RAM below the image (the boot ROM's vectors and SYSINFO) is the console's and stays.
@@ -276,6 +283,9 @@ int run(int argc, char** argv) {
         rt::fatal("this disc's 1ST_READ.BIN (SHA-256 %s) isn't the one this build was made from (%s)", sha.c_str(),
                   rt::g_lifted_sha256);
     if (disc.program.size() > kRamEnd - kProgram) rt::fatal("1ST_READ.BIN is larger than RAM");
+    const qilin::KnownBuild* build = qilin::known_build(sha);
+    if (!build || !build->sound_driver_size) rt::fatal("this boot program has no supported sound driver");
+    if (build->variable_fp_bank) rt::g_fp_call_mask = 3;
 
     rt::GuestMemory memory;
     if (!memory.ok()) rt::fatal("can't map the guest's memory: %s", memory.error());
@@ -287,6 +297,7 @@ int run(int argc, char** argv) {
     dreamcast::ta::map();
     dreamcast::map_sh4_peripherals();
     wheeler::map_rtc();
+    const wheeler::sound_cpu::Session sound_cpu(build->sound_driver_size);
     dreamcast::map_aica(disc.image.get());
     wheeler::install_bios(*disc.drive);
     dreamcast::video::start();
@@ -302,13 +313,27 @@ int run(int argc, char** argv) {
     c.r[15] = kStackTop;
     c.fpscr = 0x00040000u;  // DN = 1: denormals flushed, as the console starts
     c.vbr = 0x8C000000u;    // Boot ROM exception base, before guest startup changes VBR
+    uint32_t stack_top = kStackTop;
     try {
-        rt::call_guest(c, kProgram);
+        // The bootstrap restores its initial context with RTE and discards its stack.
+        rt::g_exception_return = [](uint32_t pc, uint32_t target) {
+            if (pc != kBootstrapHandoff) return;
+            if (target != kGameEntry) throw rt::Stop{rt::Stop::BadJump, pc, target};
+            throw BootHandoff{};
+        };
+        try {
+            rt::call_guest(c, kProgram);
+        } catch (const BootHandoff&) {
+            rt::g_exception_return = nullptr;
+            stack_top = kGameStackTop;
+            rt::log("wheeler: bootstrap transferred control to %08X", kGameEntry);
+            rt::call_guest(c, kGameEntry);
+        }
     } catch (const rt::Stop& s) {
         for (std::FILE* out : {stderr, rt::log_file()}) {  // (and into the log file)
             if (!out) continue;
             rt::report(out, s, &c);
-            rt::backtrace(out, c, kStackTop);
+            rt::backtrace(out, c, stack_top);
         }
 #if defined(QILIN_IOS)
         qilin::host::ios::show_fatal("The game reached something this port doesn't do yet.");

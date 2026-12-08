@@ -33,6 +33,7 @@ build/qilin identify "/path/to/disc.cue" --json
 build/qilin extract "/path/to/disc.cue" --file 1ST_READ.BIN --out disc
 build/qilin cfg disc/1ST_READ.BIN
 build/qilin lift disc/1ST_READ.BIN --out gen
+build/qilin armlift disc/1ST_READ.BIN --out gen
 
 cmake -S . -B build-game -DCMAKE_BUILD_TYPE=Release -DQILIN_GEN_DIR="$PWD/gen"
 cmake --build build-game --config Release --parallel 2 --target wheeler
@@ -41,7 +42,7 @@ build-game/wheeler "/path/to/disc.cue"
 
 With Visual Studio, the executables are `build/Release/qilin.exe` and `build-game/Release/wheeler.exe`. Use `QILIN_HEADLESS=1` to trace startup without a window. `-DQILIN_BRINGUP=ON` records the guest instruction at each tracked memory access for stop reports. The Windows runtime writes `wheeler.log` under `%LOCALAPPDATA%\qilin\wheeler`.
 
-Keep `disc/` and `gen/` local. The player kit uses the same extraction and lift commands, then compiles the generated sources on the player's computer.
+Keep `disc/` and `gen/` local. The player kit uses the same extraction and lift commands for both processors, then compiles the generated sources on the player's computer.
 
 ## Base
 

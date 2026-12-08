@@ -456,15 +456,20 @@ void start_driver() {
 void reg_write(uint32_t a, uint32_t v, unsigned n) {
     if (g_cpu.access && g_cpu.access(a - kRegLo, true, v, n)) return;
     if (n != 4 || (a & 3u)) throw rt::Stop{rt::Stop::Unsupported, 0, a};
-    auto held = sound::lock();
     const uint32_t off = a - kRegLo;
     uint32_t old;
-    std::memcpy(&old, g_regs + off, 4);
-    std::memcpy(g_regs + off, &v, 4);
-    if (off < 0x2000u && (off & 0x7Fu) == 0 && (v & 0x8000u)) sound::key_execute();  // the SH-4 keying channels itself
-    if (a == kArmReset && (old & 1u) && !(v & 1u)) {
-        if (g_cpu.start) g_cpu.start();
-        else start_driver();
+    {
+        auto held = sound::lock();
+        std::memcpy(&old, g_regs + off, 4);
+        std::memcpy(g_regs + off, &v, 4);
+        if (off < 0x2000u && (off & 0x7Fu) == 0 && (v & 0x8000u)) sound::key_execute();
+        if (!g_cpu.start && a == kArmReset && (old & 1u) && !(v & 1u)) start_driver();
+    }
+    if (a != kArmReset || !((old ^ v) & 1u)) return;
+    if (v & 1u) {
+        if (g_cpu.stop) g_cpu.stop();
+    } else if (g_cpu.start) {
+        g_cpu.start();
     }
 }
 
@@ -472,7 +477,7 @@ void reg_write(uint32_t a, uint32_t v, unsigned n) {
 
 void map_aica(const qilin::GdRom* disc) {
     sound::attach(g_regs, g_ram, disc);
-    sound::set_tick(driver_frame);
+    sound::set_tick(g_cpu.start ? nullptr : driver_frame);
     rt::map({kRamLo, kRamLo + kRamBytes, "sound RAM", ram_read, ram_write, ram_block});
     rt::map({kRegLo, kRegLo + kRegBytes, "sound chip registers", reg_read, reg_write});
 }

@@ -43,8 +43,8 @@ uint16_t gpr_uses(const Insn& in) {
 class Emit {
 public:
     Emit(const Cfg& cfg, const Function& f, const std::set<uint32_t>& mova_words, uint32_t setjmp,
-         const std::set<uint32_t>& idle, const std::map<uint32_t, unsigned>& frame_steps)
-        : cfg_(cfg), f_(f), mova_words_(mova_words), setjmp_(setjmp), idle_(idle), frame_steps_(frame_steps) {
+         const std::set<uint32_t>& idle, const std::map<uint32_t, unsigned>& frame_steps, bool variable_fp_bank)
+        : cfg_(cfg), f_(f), variable_fp_bank_(variable_fp_bank), mova_words_(mova_words), setjmp_(setjmp), idle_(idle), frame_steps_(frame_steps) {
         for (const auto& [pc, mode] : f.fp_modes) modes_[pc] = mode;
     }
 
@@ -132,7 +132,7 @@ private:
         for (const uint32_t pc : f_.insns) {
             const Insn in = cfg_.insn(pc);
             const sh4::Spec& s = sh4::spec(in.op);
-            if (in.op == Op::sleep || in.op == Op::ldtlb) throw Fail{pc, std::format("privileged: {}", s.name)};
+            if (in.op == Op::sleep) throw Fail{pc, std::format("privileged: {}", s.name)};
             if (f_.slots.contains(pc)) continue;
             if (!(s.flags & sh4::kBranch) || f_.tails.contains(pc)) continue;
             if (in.op == Op::bt || in.op == Op::bf || in.op == Op::bt_s || in.op == Op::bf_s || in.op == Op::bra) {
@@ -140,7 +140,12 @@ private:
                 if (in.branch_target(pc) <= pc) loops_.insert(in.branch_target(pc));
             }
         }
-        for (const JumpTable& t : f_.jtabs) targets_.insert(t.targets.begin(), t.targets.end());
+        for (const JumpTable& table : f_.jtabs) {
+            for (const uint32_t target : table.targets) {
+                targets_.insert(target);
+                if (target <= table.at) loops_.insert(target);
+            }
+        }
         // A constant jmp or braf back into the function (the CFG follows these as branches).
         for (const uint32_t pc : f_.insns) {
             const Insn in = cfg_.insn(pc);
@@ -189,17 +194,22 @@ private:
     bool double_mode(uint32_t pc) const { return mode(pc) & kFpPr; }
     bool pair_mode(uint32_t pc) const { return mode(pc) & kFpSz; }
     unsigned fbank(uint32_t pc) const { return (mode(pc) & kFpFr) ? 1 : 0; }
-    std::string bank(uint32_t pc) const { return std::format("c.fr[{}]", fbank(pc)); }
-    std::string other_bank(uint32_t pc) const { return std::format("c.fr[{}]", 1 - fbank(pc)); }
-    std::string fr(uint32_t pc, unsigned n) const { return std::format("c.fr[{}][{}]", fbank(pc), n); }
+    std::string bank(uint32_t pc) const {
+        if (variable_fp_bank_) return "c.fr[c.fpscr >> 21 & 1u]";
+        return std::format("c.fr[{}]", fbank(pc));
+    }
+    std::string other_bank(uint32_t pc) const {
+        if (variable_fp_bank_) return "c.fr[1u ^ (c.fpscr >> 21 & 1u)]";
+        return std::format("c.fr[{}]", 1 - fbank(pc));
+    }
+    std::string fr(uint32_t pc, unsigned n) const { return std::format("{}[{}]", bank(pc), n); }
     // A double-precision operand must be an even register; odd ones are illegal on the SH-4.
     static void even(uint32_t pc, unsigned n) {
         if (n & 1) throw Fail{pc, "an odd register in double precision"};
     }
     // Half `half` (0 high, 1 low) of the pair a 64-bit fmov names: DRn if even, XD(n-1) if odd.
     std::string pair_reg(uint32_t pc, unsigned n, unsigned half) const {
-        return (n & 1) ? std::format("c.fr[{}][{}]", 1 - fbank(pc), n - 1 + half)
-                       : std::format("c.fr[{}][{}]", fbank(pc), n + half);
+        return std::format("{}[{}]", pair_bank(pc, n), (n & ~1u) + half);
     }
     std::string pair_bank(uint32_t pc, unsigned n) const { return (n & 1) ? other_bank(pc) : bank(pc); }
     std::string fload(uint32_t pc, unsigned n, const std::string& addr) const {
@@ -231,7 +241,7 @@ private:
     // instruction becomes a switch on FPSCR's bits it depends on, one case
     // per meaning; a meaning the SH-4 doesn't define stops.
     std::string fp_statement(const Insn& in, uint32_t pc) const {
-        const uint8_t need = fp_needs(in);
+        const uint8_t need = fp_needs(in) & (variable_fp_bank_ ? kFpPr | kFpSz : kFpAll);
         if (!dynamic_ || !need) return statement(in, pc);
         std::map<uint8_t, std::string> cases;
         for (uint8_t m = 0; m <= kFpAll; ++m) {
@@ -286,6 +296,7 @@ private:
         const std::string gbr0 = "c.gbr + r0";
         switch (in.op) {
         case Op::nop: return ";";
+        case Op::ldtlb: return std::format("rt::ldtlb(c, {});", hex(pc));
         // ---- moves ----
         case Op::mov: return std::format("{} = {};", rn, rm);
         case Op::mov_imm: return std::format("{} = {};", rn, simm);
@@ -608,7 +619,7 @@ private:
             const std::string target = in.op == Op::jmp ? rn : std::format("{} + {}", hex(pc + 4), rn);
             body += std::format("    {{ const uint32_t target = {}; {}", target, slot);
             if (const JumpTable* table = table_at(pc)) {
-                body += "switch (target) { ";
+                body += table->entry == 4 ? "switch (qilin::guest_code_address(target)) { " : "switch (target) { ";
                 for (const uint32_t t : std::set<uint32_t>(table->targets.begin(), table->targets.end()))
                     body += std::format("case {}: goto {}; ", hex(t), label(t));
                 body += std::format("default: rt::bad_jump({}, target); }} }}\n", hex(pc));
@@ -621,8 +632,8 @@ private:
         }
         case Op::rte:
             // SR comes back from SSR before the slot runs (banks included); PC from SPC.
-            body += std::format("    {{ const uint32_t ret = c.spc; {}rt::set_sr(c, c.ssr, {}); {}{}{}c.ret = ret; return; }}\n",
-                                sync_out(), hex(pc), sync_in(), slot, sync_out());
+            body += std::format("    {{ const uint32_t ret = c.spc; {}rt::set_sr(c, c.ssr, {}); {}{}{}rt::exception_return(c, {}, ret); return; }}\n",
+                                sync_out(), hex(pc), sync_in(), slot, sync_out(), hex(pc));
             return 0;
         case Op::rts:
             // The return address is PR's before the slot runs.
@@ -659,6 +670,7 @@ private:
     uint16_t used_ = 0, written_ = 0;
     mutable bool sync_ = false;
     bool dynamic_ = false;                 // the floating-point mode is read at run time
+    bool variable_fp_bank_;
     mutable std::optional<uint8_t> forced_;  // the mode fp_statement is lifting for
     const std::set<uint32_t>& mova_words_;
     uint32_t setjmp_ = 0;
@@ -677,12 +689,13 @@ bool is_dynamic(const Function& f) { return !f.fp_unknown.empty() || !f.fp_wrong
 
 bool any_mode(const Function& f) {
     // Lifted with the mode read at run time, or a leaf with no mode-dependent instruction: right in any mode.
-    return is_dynamic(f) ||
+    return f.arbitrary_fp_entry || is_dynamic(f) ||
            (f.fp_modes.empty() && f.calls.empty() && f.tails.empty() && f.icalls.empty() && f.itails.empty() && !f.falls_into);
 }
 
-Lifter::Lifter(const Cfg& cfg, uint32_t setjmp, std::span<const uint32_t> idle, std::span<const uint32_t> frame_steps)
-    : cfg_(cfg), setjmp_(setjmp), idle_(idle.begin(), idle.end()) {
+Lifter::Lifter(const Cfg& cfg, uint32_t setjmp, std::span<const uint32_t> idle, std::span<const uint32_t> frame_steps,
+               bool variable_fp_bank)
+    : cfg_(cfg), setjmp_(setjmp), variable_fp_bank_(variable_fp_bank), idle_(idle.begin(), idle.end()) {
     for (const uint32_t a : frame_steps) frame_steps_.emplace(a, static_cast<unsigned>(frame_steps_.size()));
     // Pool words code may write: one a mova points at, or one whose address is itself a constant in
     // some pool (cached or uncached alias), as the libraries' handler table is (0x8C130B24).
@@ -701,7 +714,7 @@ Lifter::Lifter(const Cfg& cfg, uint32_t setjmp, std::span<const uint32_t> idle, 
 LiftResult Lifter::lift(const Function& f) const {
     LiftResult result;
     try {
-        Emit emit(cfg_, f, mova_words_, setjmp_, idle_, frame_steps_);
+        Emit emit(cfg_, f, mova_words_, setjmp_, idle_, frame_steps_, variable_fp_bank_);
         const std::string code = emit.run();
         result.code = emit.sync_macros() + code;
         result.dynamic = emit.dynamic();
