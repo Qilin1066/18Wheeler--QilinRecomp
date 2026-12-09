@@ -55,10 +55,20 @@
 32. Share the replay and capture parser with Metropolis Street Racer and Toy Commander, with their screen size and scale checks.
 33. Apply the translucent list's depth-write fix once: a merge had left a second copy after the wait.
 34. Share the settings file and F1 menu with Toy Commander and Metropolis Street Racer: `aspect` is read and written (offered in the menu only where a game widens its world, which this one doesn't yet), and the sound device list is hidden on iPadOS.
+35. Share `dreamcast/src/video.cpp` with Toy Commander and Metropolis Street Racer: `QILIN_RESIZE` and `QILIN_SHOT_SCREEN` from Toy Commander; the aspect ratio offered where the build defines `QILIN_ASPECT_NOTE`; `screen_widening()` no longer limited to 1 to 3.
+36. Share `dreamcast/src/pvr.cpp` with the other ports (its `SB_SBREV` and empty G2 slots now in all three).
+37. Share `host/src/paths.cpp`: on Windows, a program started by itself from a launcher download follows the kit's `data_folder` (default `user`, `%LOCALAPPDATA%\qilin\wheeler`, as before). New `qilin_portable_paths_test` (ctest, Windows).
+38. Pin `ftrv` with a matrix whose rows differ, as Toy Commander's lifted test does.
+39. Widescreen, the shared renderer: a picture with no world in it (every polygon flat, sprites included: the menus, the logos, the loading screens) stays the game's 4:3 picture, so Mode Select's buttons run off its edge as on the console instead of ending in mid-screen; in a widened picture the 2D overlays are kept to the game's own screen, so text it parks past the edge (the stage intro's LENGTH and WEIGHT) stays out of sight. New `dreamcast_render_test` cases for both.
+40. Fix the MSAA setting on GPUs without every sample count below their most (Mesa's lavapipe: 1 and 4, not 2): only the counts the GPU takes are chosen and offered.
 
 ### Disc compatibility
 
 - Fix GD-ROM CHD track offsets for images with inter-track gaps and four-frame alignment.
+
+### Widescreen
+
+- The 3D world is drawn wider for a wider screen (16:9, 21:9, up to 4:1), never stretched. `widen_to` gives the race camera's aspect (`0x8C1CE918`, 4/3 on the disc) and each split-screen view's (its record's width over height, at +0x6C) the screen's widening. The game's perspective setup (`0x8C157AE0`) then keeps the vertical angle, widens the horizontal one and widens the culling planes with it. `widening` reads the aspect back from those planes. The HUD and 2D screens keep their 4:3 shape, centred. The truck's physics state in RAM is unchanged by widening.
 
 ### Gameplay verification
 
