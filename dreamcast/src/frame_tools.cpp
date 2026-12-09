@@ -1,3 +1,4 @@
+// The run's scripting and capture switches (frame_tools.hpp).
 #include "frame_tools.hpp"
 
 #include <algorithm>
@@ -43,7 +44,22 @@ bool number(std::string_view text, uint64_t& value) {
     return result.ec == std::errc{} && result.ptr == end;
 }
 
-std::string InputScript::load(std::string_view text) {
+std::optional<unsigned> render_scale(std::string_view text) {
+    uint64_t scale = 0;
+    if (!number(text, scale) || scale < 1 || scale > 8) return std::nullopt;
+    return static_cast<unsigned>(scale);
+}
+
+std::optional<ScreenSize> screen_size(std::string_view text) {
+    const size_t at = text.find('x');
+    uint64_t width = 0, height = 0;
+    if (at == text.npos || !number(text.substr(0, at), width) || !number(text.substr(at + 1), height) ||
+        width < 64 || width > 8192 || height < 64 || height > 8192)
+        return std::nullopt;
+    return ScreenSize{static_cast<unsigned>(width), static_cast<unsigned>(height)};
+}
+
+std::string InputScript::load_ports(const std::array<std::string_view, 4>& texts) {
     using namespace maple;
     static constexpr struct {
         std::string_view name;
@@ -51,12 +67,14 @@ std::string InputScript::load(std::string_view text) {
     } buttons[] = {{"a", kA}, {"b", kB}, {"x", kX}, {"y", kY}, {"start", kStart},
                    {"up", kUp}, {"down", kDown}, {"left", kLeft}, {"right", kRight}};
     decltype(ports_) parsed;
-    if (!text.empty()) {
+    for (size_t text_port = 0; text_port < texts.size(); ++text_port) {
+        std::string_view text = texts[text_port];
+        if (text.empty()) continue;
         for (;;) {
             const bool more = text.find(',') != text.npos;
             auto item = split(text, ',');
             const auto invalid = [item] { return "invalid input event \"" + std::string(item) + "\""; };
-            uint64_t port = 1;
+            uint64_t port = text_port + 1;
             if (item.find(':') != item.npos) {
                 const auto prefix = split(item, ':');
                 if (!number(prefix, port) || port == 0 || port > parsed.size()) return invalid();
@@ -76,14 +94,17 @@ std::string InputScript::load(std::string_view text) {
             else if (control == "stick-y" && explicit_value) press.analog = Analog::y;
             else return invalid();
 
-            if (item.find('+') != item.npos) {
+            if (item.find('/') != item.npos) {
+                const auto limits = split(item, '/');
+                const bool held = item.find('+') != item.npos;
+                const auto every = split(item, '+');
+                if (!range(limits, press.first, press.last) || !number(every, press.interval) || press.interval < 20 ||
+                    (held && (!number(item, press.length) || press.length == 0)))
+                    return invalid();
+            } else if (item.find('+') != item.npos) {
                 const auto start = split(item, '+');
                 if (!number(start, press.first) || !number(item, press.length) || press.length == 0) return invalid();
                 press.last = press.first;
-            } else if (item.find('/') != item.npos) {
-                const auto limits = split(item, '/');
-                if (!range(limits, press.first, press.last) || !number(item, press.interval) || press.interval < 20)
-                    return invalid();
             } else {
                 if (!number(item, press.first)) return invalid();
                 press.last = press.first;

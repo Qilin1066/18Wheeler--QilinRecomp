@@ -54,6 +54,32 @@ int main() {
           sample(0, UINT64_MAX).buttons == maple::kB, "very long repeats and end-of-counter holds avoid expansion and overflow");
     check(script.load("").empty() && !sample(0, 0).connected, "empty input clears an active script");
 
+    // Toy Commander's held repeats: <first>-<last>/<every>+<length>.
+    check(script.load("a@100-200/40+5").empty(), "accept a repeat with a hold");
+    check(sample(0, 99).buttons == 0 && sample(0, 104).buttons == maple::kA && sample(0, 105).buttons == 0 &&
+          sample(0, 140).buttons == maple::kA && sample(0, 184).buttons == maple::kA && sample(0, 185).buttons == 0 &&
+          sample(0, 220).buttons == 0, "each repeat is held for its length, the last starting by the range's end");
+    check(script.load("b@0-100/20").empty() && sample(0, 9).buttons == maple::kB && sample(0, 10).buttons == 0,
+          "a repeat without a hold presses for ten pictures");
+    for (const auto value : {"a@100-200/40+0", "a@100-200/40+", "a@100-200/19+5", "a@100-200/+5", "a@100-200/40+5+1"})
+        check(!script.load(value).empty(), "reject a bad hold on a repeat");
+
+    // QILIN_PRESS_2 to _4: each text's events default to its own port.
+    check(script.load_ports({"a@0", "b@0", "", "1:x@0,y@0"}).empty(), "accept per-port texts");
+    check(sample(0, 0).buttons == (maple::kA | maple::kX) && sample(1, 0).buttons == maple::kB &&
+          !sample(2, 0).connected && sample(3, 0).buttons == maple::kY, "per-port texts default to their port");
+    check(!script.load_ports({"a@0", "b@"}).empty() && sample(1, 0).buttons == maple::kB,
+          "one bad per-port text keeps the whole previous script");
+
+    // QILIN_SCREEN and QILIN_SCALE (Metropolis Street Racer's checks).
+    const auto screen = screen_size("1280x960");
+    check(screen && screen->width == 1280 && screen->height == 960, "a screen size is read");
+    check(!screen_size("1280x960extra") && !screen_size("4294967424x960") && !screen_size("1280x+960") &&
+          !screen_size("63x960") && !screen_size("1280x8193") && !screen_size("1280") && !screen_size("x960"),
+          "a bad screen size is rejected");
+    check(render_scale("8") == 8u && render_scale("1") == 1u && !render_scale("0") && !render_scale("9") &&
+          !render_scale("2x") && !render_scale("-1") && !render_scale("4294967298"), "the scale is 1 to 8");
+
     Captures captures;
     check(parse_captures("frames", captures) && captures.includes(60) && !captures.includes(61),
           "capture default cadence stays at 60");

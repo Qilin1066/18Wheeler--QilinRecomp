@@ -60,7 +60,7 @@ The headless runtime also accepts these options directly.
 | Setting | Example | Effect |
 | --- | --- | --- |
 | `QILIN_PICTURES` | `1800` | Exit after presenting picture 1800 and writing its requested captures. |
-| `QILIN_PRESS` | `start@120-440/40,a@575,rt=210@1100+800,2:stick-x=90@1370+30` | Repeat Start every 40 pictures through picture 440, press A for 10 pictures, hold partial throttle on port 1, and steer on port 2. Analog values run from 0 to 255 with stick centre at 128. |
+| `QILIN_PRESS` | `start@120-440/40,a@575,rt=210@1100+800,2:stick-x=90@1370+30` | Repeat Start every 40 pictures through picture 440, press A for 10 pictures, hold partial throttle on port 1, and steer on port 2. Analog values run from 0 to 255 with stick centre at 128. A repeat can be held: `a@100-400/40+5` presses A for five pictures every forty. `QILIN_PRESS_2` to `_4` take the same events for ports 2 to 4. |
 | `QILIN_SHOT` | `frames,@600,840,1440` | Write just those pictures as PPM files. To sample regularly, use `frames,30,600-1500`. |
 | `QILIN_DUMP` | `memory,600,1440` | Write a main RAM dump at each listed picture. |
 | `QILIN_WAV` | `mix.wav` | Record the stereo mix as 44.1 kHz, 16-bit PCM. |

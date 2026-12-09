@@ -63,8 +63,11 @@ std::atomic<float> g_screen_widening{1.0f};
 [[noreturn]] void quit();
 
 void measure_screen() {
+    // The screen's shape, or the shape the settings ask for (aspect): the window letterboxes or
+    // pillarboxes a picture of another shape.
     const float aspect = g_display->screen_aspect();
-    if (aspect > 0.0f) g_screen_widening.store(std::clamp(aspect * 0.75f, 1.0f, 3.0f), std::memory_order_relaxed);
+    if (aspect > 0.0f)
+        g_screen_widening.store(std::clamp(aspect_ratio(g_settings, aspect) * 0.75f, 1.0f, 3.0f), std::memory_order_relaxed);
 }
 
 // iPadOS: the app in the background (the display saw it at its last poll):
@@ -203,8 +206,14 @@ void set_texture_packs() {
 }  // namespace
 
 void start() {
-    if (const char* presses = std::getenv("QILIN_PRESS")) {
-        const auto error = g_inputs_script.load(presses);
+    // QILIN_PRESS (frame_tools.hpp), and QILIN_PRESS_2 to _4 for ports B to D.
+    {
+        const auto text = [](const char* name) {
+            const char* value = std::getenv(name);
+            return std::string_view(value ? value : "");
+        };
+        const auto error = g_inputs_script.load_ports({text("QILIN_PRESS"), text("QILIN_PRESS_2"), text("QILIN_PRESS_3"),
+                                                       text("QILIN_PRESS_4")});
         if (!error.empty()) rt::fatal("QILIN_PRESS: %s", error.c_str());
     }
     if (const char* limit = std::getenv("QILIN_PICTURES");
@@ -241,13 +250,10 @@ void start() {
     // QILIN_SCREEN=<width>x<height>: the headless target's size (the screen's
     // shape, which the picture is widened for), 1280x960 if not given.
     if (const char* screen = std::getenv("QILIN_SCREEN"); screen && o.headless) {
-        const std::string_view dimensions = screen;
-        const size_t split = dimensions.find('x');
-        uint64_t w = 0, h = 0;
-        if (split == dimensions.npos || !frame_tools::number(dimensions.substr(0, split), w) ||
-            !frame_tools::number(dimensions.substr(split + 1), h) || w < 64 || h < 64 || w > 8192 || h > 8192)
-            rt::fatal("QILIN_SCREEN must be <width>x<height>, 64 to 8192 each");
-        o.width = static_cast<uint32_t>(w), o.height = static_cast<uint32_t>(h);
+        const auto size = frame_tools::screen_size(screen);
+        if (!size) rt::fatal("QILIN_SCREEN must be <width>x<height>, 64 to 8192 each");
+        o.width = size->width;
+        o.height = size->height;
     }
     o.fullscreen = g_settings.fullscreen;
     o.monitor = g_settings.monitor;
@@ -263,10 +269,10 @@ void start() {
                 h = int(float(m->h) * (m->pixel_density > 0 ? m->pixel_density : 1.0f));
         g_scale = h > 0 ? static_cast<uint32_t>(std::clamp((h + 479) / 480, 1, 8)) : 2u;
     }
-    if (const char* s = std::getenv("QILIN_SCALE")) {
-        uint64_t scale = 0;
-        if (!frame_tools::number(s, scale) || scale < 1 || scale > 8) rt::fatal("QILIN_SCALE must be 1 to 8");
-        g_scale = static_cast<uint32_t>(scale);
+    if (const char* text = std::getenv("QILIN_SCALE")) {
+        const auto scale = frame_tools::render_scale(text);
+        if (!scale) rt::fatal("QILIN_SCALE must be 1 to 8");
+        g_scale = *scale;
     }
     g_renderer = std::make_unique<renderer::Renderer>(g_display->gpu(), g_scale);
     g_renderer->set_anisotropy(g_settings.anisotropy);

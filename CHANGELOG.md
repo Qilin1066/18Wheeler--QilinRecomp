@@ -51,6 +51,10 @@
 28. Preserve large WAV offsets and stop before the RIFF size field overflows.
 29. Close the WAV after the last complete block on normal exit.
 30. Run Arcade, Parking, Score Attack, and Versus with isolated saves, fixed limits, capture checks, and optional audio verification.
+31. Hold each press of a repeat for a given length (`a@100-400/40+5`, Toy Commander's), and take `QILIN_PRESS_2` to `_4` for ports 2 to 4.
+32. Share the replay and capture parser with Metropolis Street Racer and Toy Commander, with their screen size and scale checks.
+33. Apply the translucent list's depth-write fix once: a merge had left a second copy after the wait.
+34. Share the settings file and F1 menu with Toy Commander and Metropolis Street Racer: `aspect` is read and written (offered in the menu only where a game widens its world, which this one doesn't yet), and the sound device list is hidden on iPadOS.
 
 ### Disc compatibility
 
