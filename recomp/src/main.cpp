@@ -21,14 +21,15 @@
 //                                                       padding / unknown (exit 3 if any unknown)
 //   qilin suspects <1ST_READ.BIN>                       functions with problems, for review
 //   qilin armdis  <file> [--base addr]                  ARM (the sound CPU's) words, decoded: the decoder check
-//   qilin armlift <driver|1ST_READ.BIN> --out <dir>     the sound CPU's driver to C++
+//   qilin armlift <driver|program> --out <dir>         the sound CPU's driver to C++: a driver file, or
+//                                                       the one a known program embeds (KnownBuild::sound_driver_*)
 //   qilin hardware <1ST_READ.BIN> [--list]               the hardware the code names: literal-pool
 //                                                       addresses in each device, by function
 //   qilin fpmode  <1ST_READ.BIN> [--list]               floating-point mode (FPSCR.PR/SZ/FR) proof: what is
 //                                                       unproven (exit 3 if anything is)
 //   qilin lift    <program> --out <dir> --test-program  the same for a program that isn't the game (the
 //                                                       lifter's own tests: recomp/tests/lift_programs.hpp)
-//   qilin lift    <1ST_READ.BIN> --out <dir>                 lifts every function it can to C++ (for the
+//   qilin lift    <program> --out <dir>                 lifts every function it can to C++ (for the
 //                                                       differential test and, later, the game build)
 //   qilin trial   <1ST_READ.BIN> --base addr            what exploring addr as a function finds, and
 //                                                       whether weak evidence would be enough for it
@@ -96,10 +97,10 @@ int usage() {
                "  qilin suspects <1ST_READ.BIN>\n"
                "  qilin trial   <1ST_READ.BIN> --base addr\n"
                "  qilin armdis  <file> [--base addr]\n"
-               "  qilin armlift <driver|1ST_READ.BIN> --out <dir>\n"
+               "  qilin armlift <driver|program> --out <dir>\n"
                "  qilin hardware <1ST_READ.BIN> [--list]\n"
                "  qilin fpmode  <1ST_READ.BIN> [--list]\n"
-               "  qilin lift    <1ST_READ.BIN> --out <dir> [--test-program]\n"
+               "  qilin lift    <program> --out <dir> [--test-program]\n"
                "  qilin --version\n");
     return 2;
 }

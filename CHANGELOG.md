@@ -83,6 +83,11 @@
 - File store: a path through a file (ENOTDIR on Linux and macOS) is a missing file, not an unreadable one (Toy Commander c845bf7).
 - Add a stick dead zone setting (F1, Controls, or stick_deadzone in [controls]): 0, the default, keeps the game's own handling; up to 50 percent of the left stick's travel reads as the centre, the rest rescaled over the whole range. Kept in step with Toy Commander and Metropolis Street Racer.
 
+- Interrupts: Metropolis Street Racer delivers them through `graphics_interrupt` and `system_bus_interrupt` too, so `dreamcast/src/interrupts.cpp` and `game.hpp` are the same in both.
+- Recompiler: `recomp/src/` and `recomp/runtime/` are the same as Metropolis Street Racer's. This game's builds and disc are in `wheeler/recomp/known_builds.cpp`; fatal messages still start `wheeler:` (from `QILIN_APP`).
+
+- Renderer and HUD: Toy Commander's HUD placement (`dreamcast/src/hud.cpp`) is shared, and the renderer, video code and pixel shader are the same in all three ports. This game gives no HUD viewports, so its race HUD stays in the middle 4:3: its corner pieces are joined by what passes between them (the mirror, a lens flare, SHIFT UP!) and would jump between the corners and the middle.
+
 ### Shared runtime from Metropolis Street Racer (its 0.11.5, 0.11.6 and main since)
 
 This project's `dreamcast/`, `host/`, `recomp/runtime/` and disc reader came from Metropolis Street Racer at 0fb80d7. Its later shared changes (e2f5d11, 9611f55, d70bcbf) are merged in; this project's own additions (replays, scheduled captures, its interrupt routing, the ARM lifter's stack calls and dispatch tables) are kept.

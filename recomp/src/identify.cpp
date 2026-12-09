@@ -22,7 +22,7 @@ std::string plain_version(std::string_view v) {
     return std::string(v);
 }
 
-// "18 Wheeler: American Pro Trucker (Europe), MK-5106450 version 1.700"
+// "Some Game (USA), MK-00000 version 1.000": title, product number and version.
 std::string describe(const SupportedDisc& d) {
     return std::string(d.title) + ", " + std::string(d.product) + " version " + plain_version(d.version);
 }
@@ -60,22 +60,7 @@ std::string json_string(std::string_view s) {
     return out + "\"";
 }
 
-// The known build whose file is `file` and product `product` (bootfile.cpp's table): its SHA-256.
-std::string_view sha_of(std::string_view file, std::string_view product) {
-    for (const KnownBuild& b : known_builds())
-        if (b.file == file && b.product_number == product) return b.sha256;
-    throw std::logic_error("no known build for the supported disc's program");
-}
-
 }  // namespace
-
-std::span<const SupportedDisc> supported_discs() {
-    static const SupportedDisc kDiscs[] = {
-        {"18 Wheeler: American Pro Trucker (Europe)", "MK-5106450", "V1.700", "1ST_READ.BIN",
-         sha_of("1ST_READ.BIN", "MK-5106450")},
-    };
-    return kDiscs;
-}
 
 Identity identify(const fs::path& input, std::string_view want, std::span<const SupportedDisc> discs) {
     const SupportedDisc* wanted = nullptr;

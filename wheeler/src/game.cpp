@@ -107,6 +107,14 @@ void widen_to(float target) {
 // The game has no movies: no movie player in its program and no movie on the disc (its six AFS
 // archives are models, stages, sprites, sound and streamed music); its attract demo is drawn live.
 bool movie_playing() { return false; }
+
+// HUD placement (dreamcast/src/hud.hpp): none. The race HUD stays in the
+// middle 4:3, as the game draws it. Its corner pieces (the destination and
+// time, the load and pay, the speedometer) would be joined into one group by
+// what passes between them (the mirror, a lens flare's rings, SHIFT UP!), so
+// they would jump between the corners and the middle as those come and go.
+bool menu_scene() { return false; }
+hud::Viewports hud_viewports(const ta::Scene&) { return {}; }
 bool frame_rate_choice() { return false; }
 void set_frame_rate(unsigned, double) {}
 

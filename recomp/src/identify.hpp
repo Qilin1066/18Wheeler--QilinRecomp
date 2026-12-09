@@ -10,7 +10,7 @@
 // names what it is and what's needed), 2 when it can't be read at all. The
 // message is a plain sentence for the player. Here: the disc's file system
 // holds a boot program with a supported SHA-256.
-// (bootfile.cpp's known builds). IP.BIN says what the disc claims to be.
+// (the game's known_builds.cpp). IP.BIN says what the disc claims to be.
 // Nothing is written.
 #pragma once
 
@@ -26,14 +26,14 @@ namespace qilin {
 // product number and version IP.BIN gives, and the program on it that is
 // lifted, with that file's SHA-256.
 struct SupportedDisc {
-    std::string_view title;    // "18 Wheeler: American Pro Trucker (Europe)"
-    std::string_view product;  // "MK-51012"
+    std::string_view title;    // "Some Game (USA)"
+    std::string_view product;  // "MK-00000"
     std::string_view version;  // "V1.010"
     std::string_view program;  // "1ST_READ.BIN": its path on the disc
     std::string_view sha256;
 };
 
-// What this port supports (from bootfile.cpp's known builds).
+// What this port supports (the game's known_builds.cpp).
 std::span<const SupportedDisc> supported_discs();
 
 struct Identity {

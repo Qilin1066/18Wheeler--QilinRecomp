@@ -2,9 +2,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
-#include <thread>
-#include <bit>
 #include <cmath>
 #include <optional>
 
@@ -61,7 +58,10 @@ void raise_blanks() {
     video::vblank();
 }
 
-// Level-4 events remain asserted until the guest handler acknowledges them.
+// The level-4 interrupt: the system bus's normal, external and error events
+// enabled in IML4 (0x005F6920, 0x005F6924, 0x005F6928). Each stays asserted
+// until the game's handler acknowledges it, so the handler runs again while
+// any is left. Returns whether one was held back by IMASK.
 bool level4(rt::Context& c) {
     for (int n = 0; n < 64; ++n) {
         const uint32_t normal = pvr_register(0x005F6900u) & pvr_register(0x005F6920u);
