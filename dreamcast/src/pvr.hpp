@@ -8,7 +8,7 @@
 
 namespace dreamcast {
 
-inline constexpr uint32_t kPtAlphaRef = 0x005F811Cu;
+inline constexpr uint32_t kPtAlphaRef = 0x005F811Cu;  // the punch-through alpha threshold
 
 // Maps the registers and video memory on the bus.
 void map_pvr();

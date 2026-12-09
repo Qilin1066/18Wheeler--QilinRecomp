@@ -43,8 +43,10 @@ $info.RedirectStandardOutput = $true
 $info.RedirectStandardError = $true
 $info.WorkingDirectory = $outputPath
 
-foreach ($name in @('QILIN_DUMP', 'QILIN_DUMP_SCENE', 'QILIN_WAV')) {
-    $info.EnvironmentVariables.Remove($name)
+# Every QILIN_ switch the calling shell has set (QILIN_PARTIAL_DISC, QILIN_SCALE, the traces...)
+# would change the run: only the ones set below reach the game.
+foreach ($name in @($info.EnvironmentVariables.Keys)) {
+    if ($name -like 'QILIN_*') { $info.EnvironmentVariables.Remove($name) }
 }
 $info.EnvironmentVariables['QILIN_HEADLESS'] = '1'
 $info.EnvironmentVariables['QILIN_SCREEN'] = '640x480'

@@ -16,6 +16,7 @@
 #                   toolchain/zig/ (the zig release, less other systems' C libraries)
 # The launcher builds from the player's 1ST_READ.BIN at first run.
 set -eu
+[ $# -eq 3 ] || { echo "usage: tools/player-kit/package-linux.sh wheeler <version> <out.tar.gz>" >&2; exit 2; }
 game=$1
 version=$2
 out=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
@@ -25,6 +26,7 @@ root=$(cd "$here/../.." && pwd)
 zig_dir=$(cd "${ZIG_DIR:?set ZIG_DIR to the unpacked zig release}" && pwd)
 build=${BUILD_DIR:-$root/build-player-kit-linux}
 stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT   # however it ends: a failure part-way left hundreds of MB behind
 pkg="$stage/$PACKAGE"
 exe=${EXE%.exe}   # 18Wheeler: no .exe on Linux
 
@@ -80,7 +82,7 @@ mkdir -p "$lic/zig"
 # places in its folder: libc++, libc++abi and libunwind (the LLVM
 # licence), glibc's and musl's notices for their headers and stubs.
 (cd "$z" && find . -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'COPYRIGHT*' -o -iname 'NOTICE*' \) | LC_ALL=C sort) |
-while read -r f; do
+while IFS= read -r f; do   # IFS=: a name's leading or trailing spaces kept
     mkdir -p "$lic/zig/$(dirname "$f")"
     cp "$z/$f" "$lic/zig/$f"
 done

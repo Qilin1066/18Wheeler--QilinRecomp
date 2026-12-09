@@ -1,6 +1,7 @@
 // 18 Wheeler Dreamcast compatibility runtime.
 // Runtime code: no std::format.
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -75,16 +76,38 @@ struct BootHandoff {};
 
 // The game's image and IP.BIN in RAM, and RAM above the image cleared, as on a first start. Low
 // RAM below the image (the boot ROM's vectors and SYSINFO) is the console's and stays.
+// (Checked here, where it is copied: read_disc checks as it reads, and a restart loads it again.)
 void load_program(const std::vector<uint8_t>& program, const std::vector<uint8_t>& ip_bin) {
+    if (program.size() > kRamEnd - kProgram || ip_bin.size() > kProgram - kIpBin)
+        rt::fatal("the game's program (%zu bytes) or IP.BIN (%zu bytes) is larger than its place in RAM", program.size(), ip_bin.size());
     std::memcpy(rt::g_mem + kProgram, program.data(), program.size());
     std::memset(rt::g_mem + kProgram + program.size(), 0, kRamEnd - kProgram - program.size());
     if (!ip_bin.empty()) std::memcpy(rt::g_mem + kIpBin, ip_bin.data(), std::min<size_t>(ip_bin.size(), 0x8000u));
 }
 
-std::optional<std::vector<uint8_t>> read_whole(const std::filesystem::path& p) {
-    std::ifstream f(p, std::ios::binary);
+// A whole file of at most `limit` bytes; nullopt when it is missing, larger or can't be read
+// (a stream iterator stops at a read error as at the end, which handed on a short file).
+std::optional<std::vector<uint8_t>> read_whole(const std::filesystem::path& p, size_t limit) {
+    std::ifstream f(p, std::ios::binary | std::ios::ate);
     if (!f) return std::nullopt;
-    return std::vector<uint8_t>(std::istreambuf_iterator<char>(f), {});
+    const auto size = f.tellg();
+    if (size < 0 || static_cast<uint64_t>(size) > limit) return std::nullopt;
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    if (size && (!f.seekg(0) || !f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size))))
+        return std::nullopt;
+    return bytes;
+}
+
+// A file at the top of an extracted disc folder, its name matched without regard to case (the
+// disc's names are upper case; a copy's may not be, and the drive matches them so: drive.cpp).
+std::optional<std::vector<uint8_t>> read_in_folder(const std::filesystem::path& folder, std::string_view name, size_t limit) {
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(folder, ec)) {
+        const std::string found = qilin::utf8_path(e.path().filename());
+        if (std::ranges::equal(found, name, [](char x, char y) { return std::toupper(static_cast<unsigned char>(x)) == y; }))
+            return read_whole(e.path(), limit);
+    }
+    return std::nullopt;
 }
 
 struct Disc {
@@ -100,10 +123,10 @@ Disc read_disc(const std::filesystem::path& path) {
     const std::string shown = qilin::utf8_path(path);  // for messages (a Windows path may be any text)
     std::error_code ec;
     if (std::filesystem::is_directory(path, ec)) {
-        auto program = read_whole(path / "1ST_READ.BIN");
-        if (!program) rt::fatal("%s: no 1ST_READ.BIN in this folder", shown.c_str());
+        auto program = read_in_folder(path, "1ST_READ.BIN", kRamEnd - kProgram);
+        if (!program || program->empty()) rt::fatal("%s: missing, oversized or unreadable 1ST_READ.BIN", shown.c_str());
         d.program = std::move(*program);
-        if (auto ip = read_whole(path / "IP.BIN")) d.ip_bin = std::move(*ip);
+        if (auto ip = read_in_folder(path, "IP.BIN", kProgram - kIpBin)) d.ip_bin = std::move(*ip);
         std::string why;
         d.drive = wheeler::Drive::of_folder(path, why);
         if (!d.drive) rt::fatal("%s: %s", shown.c_str(), why.c_str());
@@ -116,6 +139,7 @@ Disc read_disc(const std::filesystem::path& path) {
     if (!files) rt::fatal("%s: %s", shown.c_str(), files.error().c_str());
     for (const qilin::GdFile& f : *files)
         if (f.path == "1ST_READ.BIN") {
+            if (f.size > kRamEnd - kProgram) rt::fatal("%s: 1ST_READ.BIN is larger than RAM", shown.c_str());
             auto bytes = d.image->read_file(f);
             if (!bytes) rt::fatal("%s: 1ST_READ.BIN: %s", shown.c_str(), bytes.error().c_str());
             d.program = std::move(*bytes);
@@ -251,12 +275,14 @@ void report_crashes() {
     stack_t alternate{};
     alternate.ss_sp = stack;
     alternate.ss_size = sizeof stack;
-    sigaltstack(&alternate, nullptr);
+    // (Not given: a crash is still reported, unless it is the stack that ran out.)
+    if (sigaltstack(&alternate, nullptr) != 0) rt::log("wheeler: no stack of its own for the crash report: a used-up stack won't be reported");
     struct sigaction action {};
     action.sa_sigaction = crashed;
     action.sa_flags = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK;
     sigemptyset(&action.sa_mask);
-    for (const int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigaction(sig, &action, nullptr);
+    for (const int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT})
+        if (sigaction(sig, &action, nullptr) != 0) rt::log("wheeler: signal %d's crash report can't be set up", sig);
 #endif
 }
 
@@ -282,12 +308,14 @@ int run(int argc, char** argv) {
     if (sha != rt::g_lifted_sha256)
         rt::fatal("this disc's 1ST_READ.BIN (SHA-256 %s) isn't the one this build was made from (%s)", sha.c_str(),
                   rt::g_lifted_sha256);
-    if (disc.program.size() > kRamEnd - kProgram) rt::fatal("1ST_READ.BIN is larger than RAM");
     const qilin::KnownBuild* build = qilin::known_build(sha);
     if (!build || !build->sound_driver_size) rt::fatal("this boot program has no supported sound driver");
     if (build->variable_fp_bank) rt::g_fp_call_mask = 3;
 
-    rt::GuestMemory memory;
+    // Static: run returns (a stop's report, the game's end) with the sound, interrupt and display
+    // threads still using guest memory, and main ends the process without destructors. A local
+    // here was unmapped under them as run returned.
+    static rt::GuestMemory memory;
     if (!memory.ok()) rt::fatal("can't map the guest's memory: %s", memory.error());
     rt::g_mem = memory.base();
     load_program(disc.program, disc.ip_bin);
@@ -303,7 +331,11 @@ int run(int argc, char** argv) {
     dreamcast::video::start();
     dreamcast::sound::start();
     // A GD-ROM DMA's end is the system bus's normal event 14 (0xA40), delivered at the next poll.
-    wheeler::set_bus_event([](rt::Context&, uint32_t event) { dreamcast::raise_event((event - 0xA00u) / 0x20u + 12u); });
+    // (Only the normal events 0xA00-0xAE0 are that; another would wrap into a wrong event.)
+    wheeler::set_bus_event([](rt::Context& c, uint32_t event) {
+        if (event < 0xA00u || event > 0xAE0u || (event & 0x1Fu)) throw rt::Stop{rt::Stop::Unsupported, c.pr, event};
+        dreamcast::raise_event((event - 0xA00u) / 0x20u + 12u);
+    });
 
     dreamcast::video::on_blank(progress);
     dreamcast::start_interrupts();
@@ -347,7 +379,9 @@ int run(int argc, char** argv) {
 }  // namespace
 
 #if !defined(QILIN_IOS)
-int main(int argc, char** argv) { return run(argc, argv); }
+// Ended with rt::end, as the iPad's is: run returns with the sound, interrupt and display
+// threads still going, and returning from main would run static destructors under them.
+int main(int argc, char** argv) { rt::end(run(argc, argv)); }
 #else
 namespace {
 

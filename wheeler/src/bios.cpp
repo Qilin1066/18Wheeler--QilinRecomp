@@ -79,7 +79,12 @@ uint32_t font_read(uint32_t a, unsigned n) {
     said = true;
     return 0;
 }
-void font_write(uint32_t a, uint32_t v, unsigned) { throw rt::Stop{rt::Stop::Unsupported, a, v}; }  // ROM
+// A write to the boot ROM: said, and stopped with the address as the value and the instruction
+// left to the bus (the stop gave the address as the instruction and the value written as its value).
+void font_write(uint32_t a, uint32_t v, unsigned n) {
+    rt::log("wheeler: the game writes the boot ROM at %08X (%u bytes, value %08X), which is read-only", a, n, v);
+    throw rt::Stop{rt::Stop::Unsupported, 0, a};
+}
 
 // The rest of the boot ROM (its code, below the font). It's Sega's: reads give 0, and the first
 // says where. The game reads it by mistake: in the race, 0x8C09C9E2 reads the byte at offset 93
@@ -111,7 +116,10 @@ void rom_font(rt::Context& c) {
 // 0 or the bytes, -1 on a bad argument.
 // QILIN_TRACE_FLASH logs each call and its caller.
 void flash(rt::Context& c) {
-    static const bool trace = std::getenv("QILIN_TRACE_FLASH") != nullptr;
+    static const bool trace = [] {  // set and not 0, as QILIN_TRACE_GDROM (=0 turned it on)
+        const char* t = std::getenv("QILIN_TRACE_FLASH");
+        return t && *t && *t != '0';
+    }();
     if (trace) rt::log("wheeler: FLASHROM %u r4 %08X r5 %08X r6 %08X from %08X", c.r[7], c.r[4], c.r[5], c.r[6], c.pr);
     switch (c.r[7]) {
     case 0: {
@@ -175,17 +183,31 @@ Request g_last;
 //   pieces).
 // So call 1 answers 3 once after the stream opens and after each piece, until
 // call 7 has been asked; 1 between pieces; 2, complete, once no data is left.
-// Abort (call 8) ends it.
+// Abort (call 8) ends it. The disc is read a batch of sectors at a time, the next batch read
+// ahead on the drive's own thread (Metropolis Street Racer's, kept in step: drive.cpp).
+constexpr uint32_t kSectorBytes = transfer::kSectorBytes;
+constexpr uint32_t kReadBatch = Drive::kStreamBatchSectors;
+
 struct Stream {
     uint32_t id = 0;
     uint32_t sector = 0;     // the next one to read from the disc
     uint64_t left = 0;       // bytes still to come out of the stream
     uint64_t sent = 0;       // bytes handed out so far
-    uint8_t buffer[2048];    // the sector being handed out
-    uint32_t in_buffer = 0;  // bytes of it not yet handed out
+    std::array<uint8_t, kReadBatch * kSectorBytes> buffer;
+    uint32_t buffered = 0, offset = 0;
     bool to_report = false;  // opened, or a piece moved, and call 7 not asked since
 };
 Stream g_stream;
+
+void cancel_stream() {
+    g_stream.id = 0;  // a new request overwrites the cursors before using the buffer
+    if (g_drive) g_drive->discard_prefetch();
+}
+
+void hint_stream(uint64_t bytes) {
+    if (bytes) g_drive->prefetch(g_stream.sector, static_cast<uint32_t>(std::min<uint64_t>(kReadBatch, (bytes - 1) / kSectorBytes + 1)));
+}
+
 uint32_t g_next_id = 1;
 // The GD-ROM DMA's end (event 0xA40), raised as the DMA is done. Raising it only marks the
 // event in the system bus's interrupt status (wheeler/src/main.cpp): the game takes it at its next
@@ -227,10 +249,14 @@ uint32_t read_sectors(rt::Context& c, uint32_t frame, uint32_t count, uint32_t t
     const auto bytes = transfer::read_bytes(frame, count);
     if (!bytes || !transfer::address_range(to, *bytes))
         gd_stop(c, "a read with an invalid or overflowing range", frame);
-    uint8_t data[2048];
-    for (uint32_t k = 0; k < count; ++k) {
-        if (!g_drive->read(frame - kFrameOffset + k, data)) rt::fatal("GD-ROM: %s", g_drive->error().c_str());
-        to_guest(c, to + k * 2048, data, 2048);
+    // A batch of sectors a read (a disc image's track reads one run of them), not one at a time.
+    std::array<uint8_t, kReadBatch * kSectorBytes> data;
+    for (uint32_t k = 0; k < count;) {
+        const uint32_t sectors = std::min(kReadBatch, count - k);
+        if (!g_drive->read_many(frame - kFrameOffset + k, sectors, data.data()))
+            rt::fatal("GD-ROM: %s", g_drive->error().c_str());
+        to_guest(c, to + k * kSectorBytes, data.data(), sectors * kSectorBytes);
+        k += sectors;
     }
     return *bytes;
 }
@@ -279,9 +305,11 @@ void gd_send_command(rt::Context& c) {
         // A stream the game leaves unfinished (the file system streams ahead, then seeks
         // elsewhere) ends when the next one starts: the drive takes one streaming read at a time,
         // and a new command ends the one in progress. A later call naming the old one stops.
-        g_stream.id = r.id, g_stream.sector = frame - kFrameOffset, g_stream.in_buffer = 0, g_stream.sent = 0;
+        cancel_stream();
+        g_stream.id = r.id, g_stream.sector = frame - kFrameOffset, g_stream.buffered = 0, g_stream.offset = 0, g_stream.sent = 0;
         g_stream.left = *bytes;
         g_stream.to_report = true;
+        hint_stream(g_stream.left);
         break;
     }
     case kVersion: {
@@ -306,8 +334,7 @@ void gd_check_command(rt::Context& c) {
     const uint32_t id = c.r[4], status = c.r[5];
     if (id != 0 && id == g_stream.id) {
         const uint32_t sent = static_cast<uint32_t>(g_stream.sent);
-        rt::st32(status, 0), rt::st32(status + 4, 0), rt::st32(status + 8, sent), rt::st32(status + 12, 0);
-        rt::st32(status + 12, 1);
+        rt::st32(status, 0), rt::st32(status + 4, 0), rt::st32(status + 8, sent), rt::st32(status + 12, 1);
         c.r[0] = !g_stream.left ? 2 : g_stream.to_report ? 3 : 1;
         if (!g_stream.left) g_stream.id = 0;
         return;
@@ -340,14 +367,21 @@ void gd_dma_transfer(rt::Context& c) {
         return;
     }
     while (bytes) {
-        if (g_stream.in_buffer == 0) {
-            if (!g_drive->read(g_stream.sector++, g_stream.buffer)) rt::fatal("GD-ROM: %s", g_drive->error().c_str());
-            g_stream.in_buffer = 2048;
+        if (g_stream.offset == g_stream.buffered) {
+            const uint32_t sectors = std::min(kReadBatch, (bytes - 1) / kSectorBytes + 1);
+            uint8_t* const out = g_stream.buffer.data();
+            if (!g_drive->read_prefetched(g_stream.sector, sectors, out) && !g_drive->read_many(g_stream.sector, sectors, out))
+                rt::fatal("GD-ROM: %s", g_drive->error().c_str());
+            g_stream.sector += sectors;
+            g_stream.buffered = sectors * kSectorBytes;
+            g_stream.offset = 0;
+            hint_stream(g_stream.left - g_stream.buffered);
         }
-        const uint32_t n = std::min(bytes, g_stream.in_buffer);
-        to_guest(c, to, g_stream.buffer + (2048 - g_stream.in_buffer), n);
-        to += n, bytes -= n, g_stream.in_buffer -= n, g_stream.left -= n, g_stream.sent += n;
+        const uint32_t n = std::min(bytes, g_stream.buffered - g_stream.offset);
+        to_guest(c, to, g_stream.buffer.data() + g_stream.offset, n);
+        to += n, bytes -= n, g_stream.offset += n, g_stream.left -= n, g_stream.sent += n;
     }
+    if (!g_stream.left) g_drive->discard_prefetch();
     g_dma_end_pending = true;
     deliver_pending(c);
     g_stream.to_report = true;
@@ -367,7 +401,7 @@ void gd_dma_check(rt::Context& c) {
 // Call 8: abandons request r4: a stream ends; anything else is already done.
 void gd_abort(rt::Context& c) {
     deliver_pending(c);
-    if (c.r[4] != 0 && c.r[4] == g_stream.id) g_stream = Stream{};
+    if (c.r[4] != 0 && c.r[4] == g_stream.id) cancel_stream();
     c.r[0] = 0;
 }
 
@@ -417,7 +451,9 @@ void gdrom(rt::Context& c) {
     }();
     if (!trace) return gdrom_call(c);
     const uint32_t r4 = c.r[4], r5 = c.r[5], r7 = c.r[7], from = c.pr;
-    const uint32_t w0 = r5 && rt::in_ram(r5) ? rt::ld32(r5) : 0, w1 = r5 && rt::in_ram(r5) ? rt::ld32(r5 + 4) : 0;
+    // (Both words in RAM, or neither read: the trace mustn't stop where the call wouldn't.)
+    const bool readable = r5 && rt::ram_range(r5, 8);
+    const uint32_t w0 = readable ? rt::ld32(r5) : 0, w1 = readable ? rt::ld32(r5 + 4) : 0;
     gdrom_call(c);
     static uint32_t last[5] = {}, repeats = 0;
     const uint32_t now[5] = {r7, r4, w0, c.r[0], from};
@@ -447,7 +483,7 @@ void gdrom_call(rt::Context& c) {
     case 6: return gd_dma_transfer(c);
     case 7: return gd_dma_check(c);
     case 8: return gd_abort(c);
-    case 9: deliver_pending(c), g_stream = Stream{}, c.r[0] = 0; return;  // reset: a stream ends
+    case 9: deliver_pending(c), cancel_stream(), c.r[0] = 0; return;  // reset: a stream ends
     default: unknown("GDROM (0x8C0000BC)", c);
     }
 }
@@ -455,7 +491,9 @@ void gdrom_call(rt::Context& c) {
 // leaves through it (the soft reset, A + B + X + Y + Start, or its exit): the program ends.
 void system(rt::Context& c) {
     rt::log("wheeler: the game hands back to the console (SYSTEM, r4 = %d): exiting", static_cast<int>(c.r[4]));
-    std::exit(0);
+    // rt::end, not std::exit: the sound and interrupt threads are still running, and static
+    // destructors would destroy what they use under them.
+    rt::end(0);
 }
 
 constexpr std::array<rt::Provided, 5> kCalls{{
@@ -489,6 +527,9 @@ void install_bios(Drive& drive) {
 }  // namespace wheeler
 
 void wheeler::set_bios_language(unsigned language) {
-    g_language = static_cast<uint8_t>(language <= 5 ? language : 1);
+    // The factory record's digit, 0 to 5 (the settings file allows 1 to 4). Another was quietly
+    // made English; it is a caller's mistake, and says so.
+    if (language > 5) rt::fatal("language %u isn't one the console's settings have (0 to 5)", language);
+    g_language = static_cast<uint8_t>(language);
     copy_sysinfo();
 }

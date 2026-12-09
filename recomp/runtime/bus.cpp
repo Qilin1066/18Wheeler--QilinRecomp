@@ -161,12 +161,17 @@ void bus_flush_store_queue(uint32_t a, uint32_t pc) {
     }
     const Device* d = device_at(target, 32);
     if (!d) nothing_there(target, pc);
-    if (d->write_block) return d->write_block(device_address(target), q, 32);
-    if (!d->write) nothing_there(target, pc);
-    for (unsigned k = 0; k < 32; k += 4) {
-        uint32_t w;
-        std::memcpy(&w, q + k, 4);
-        d->write(device_address(target) + k, w, 4);
+    if (!d->write_block && !d->write) nothing_there(target, pc);
+    try {
+        if (d->write_block) return d->write_block(device_address(target), q, 32);
+        for (unsigned k = 0; k < 32; k += 4) {
+            uint32_t w;
+            std::memcpy(&w, q + k, 4);
+            d->write(device_address(target) + k, w, 4);
+        }
+    } catch (Stop& s) {
+        if (s.pc == 0) s.pc = pc;  // a device's own stop names the pref that sent the queue
+        throw;
     }
 }
 

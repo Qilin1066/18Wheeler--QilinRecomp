@@ -7,7 +7,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # iPadOS and iOS (-DCMAKE_SYSTEM_NAME=iOS, tools/player-kit/ios.cmake): iOS
-# 16, the oldest the iOS kit is built for (docs/platforms.md, the iPad).
+# 16, the oldest the iOS kit is built for (Toy Commander--QilinRecomp's docs/platforms.md, the iPad).
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 16.0 CACHE STRING "oldest iOS the runtime runs on")
 endif()
@@ -204,7 +204,7 @@ if(WIN32)
 endif()
 
 find_package(Threads REQUIRED)
-add_executable(dreamcast_clock_test dreamcast/tests/clock_test.cpp dreamcast/src/clock.cpp)
+add_executable(dreamcast_clock_test dreamcast/tests/clock_test.cpp dreamcast/src/clock.cpp dreamcast/src/interrupt_clock.cpp)
 target_include_directories(dreamcast_clock_test PRIVATE dreamcast/src)
 target_link_libraries(dreamcast_clock_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME dreamcast_clock_test COMMAND dreamcast_clock_test)
@@ -334,7 +334,7 @@ if(QILIN_HOST)
     # sound chip's channels and flash memory. Built without the game, so CI compiles it.
     add_library(dreamcast_hw STATIC dreamcast/src/pvr.cpp dreamcast/src/texture.cpp dreamcast/src/renderer.cpp
         dreamcast/src/video.cpp dreamcast/src/frame_tools.cpp dreamcast/src/maple.cpp dreamcast/src/sh4.cpp dreamcast/src/clock.cpp dreamcast/src/ta.cpp
-        dreamcast/src/interrupts.cpp dreamcast/src/sound.cpp dreamcast/src/flash.cpp dreamcast/src/aica.cpp)
+        dreamcast/src/interrupts.cpp dreamcast/src/interrupt_clock.cpp dreamcast/src/sound.cpp dreamcast/src/flash.cpp dreamcast/src/aica.cpp)
     target_include_directories(dreamcast_hw PUBLIC dreamcast/src)
     target_link_libraries(dreamcast_hw PUBLIC qilin_runtime dreamcast_menu qilin_disc qilin_file_store PRIVATE SDL3::SDL3-static qilin_warnings)
     target_compile_definitions(dreamcast_hw PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
@@ -362,10 +362,10 @@ if(QILIN_HOST)
     target_include_directories(qilin_paths_test PRIVATE recomp/runtime)
     target_link_libraries(qilin_paths_test PRIVATE qilin_host qilin_file_store qilin_warnings)
     add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
-    # The texture decoder and the renderer, without the game.
-    add_executable(dreamcast_render_test dreamcast/tests/render_test.cpp dreamcast/src/texture.cpp dreamcast/src/renderer.cpp)
+    # The tile accelerator, texture decoder and renderer, without the game.
+    add_executable(dreamcast_render_test dreamcast/tests/render_test.cpp dreamcast/src/ta.cpp dreamcast/src/pvr.cpp dreamcast/src/texture.cpp dreamcast/src/renderer.cpp)
     target_include_directories(dreamcast_render_test PRIVATE dreamcast/src recomp/runtime)
-    target_link_libraries(dreamcast_render_test PRIVATE qilin_host qilin_file_store qilin_warnings)
+    target_link_libraries(dreamcast_render_test PRIVATE qilin_host qilin_file_store qilin_platform qilin_warnings)
     add_test(NAME dreamcast_render_test COMMAND dreamcast_render_test)
     set_tests_properties(dreamcast_render_test PROPERTIES SKIP_RETURN_CODE 77)
     # The settings file's reader and writer, and the saves' history.
@@ -399,6 +399,13 @@ if(QILIN_HOST)
     target_link_libraries(qilin_audio_callback_test PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_audio_callback_test COMMAND qilin_audio_callback_test)
     set_tests_properties(qilin_audio_callback_test PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy;SDL_AUDIO_DEVICE_SAMPLE_FRAMES=128" TIMEOUT 40)
+    # The sound chip's registers, DMA and mixer with the sound CPU's side (wheeler/src/sound_cpu.cpp,
+    # Metropolis Street Racer's), a stand-in for the lifted driver.
+    add_executable(dreamcast_aica_test dreamcast/tests/aica_test.cpp wheeler/src/sound_cpu.cpp recomp/runtime/bus.cpp
+        recomp/runtime/dispatch.cpp recomp/runtime/system.cpp)
+    target_include_directories(dreamcast_aica_test PRIVATE wheeler/src)
+    target_link_libraries(dreamcast_aica_test PRIVATE dreamcast_hw qilin_platform qilin_warnings Threads::Threads)
+    add_test(NAME dreamcast_aica_test COMMAND dreamcast_aica_test)
     # Extra environment for the tests that draw (VAR=value;...). CI's sanitizer run preloads the
     # Vulkan driver, so the loader's dlclose at vkDestroyInstance doesn't unmap it before the leak
     # check, which then can't name (or suppress) what the driver keeps.
@@ -435,7 +442,8 @@ endif()
 # built without the lifted code too, so CI compiles it ----
 add_library(wheeler_port STATIC wheeler/src/onchip.cpp wheeler/src/bios.cpp wheeler/src/rtc.cpp wheeler/src/drive.cpp wheeler/src/romfont.cpp)
 target_include_directories(wheeler_port PUBLIC wheeler/src)
-target_link_libraries(wheeler_port PUBLIC qilin_runtime qilin_disc PRIVATE qilin_warnings)
+target_link_libraries(wheeler_port PUBLIC qilin_runtime qilin_disc PRIVATE qilin_warnings Threads::Threads)
+target_include_directories(wheeler_port PRIVATE tools/player-kit/launcher)  # disc.json: the launcher's JSON parser
 if(QILIN_HOST)
     target_link_libraries(wheeler_port PUBLIC dreamcast_hw)  # flash memory (the boot ROM's FLASHROM calls)
 else()
@@ -451,7 +459,7 @@ endif()
 # program with every compiler. The game is wheeler_game plus the lifted code
 # (QILIN_GEN_DIR below), and the player kit is wheeler_game in one archive.
 # During the bring-up: each access notes its instruction, so a stop names it
-# (docs/runtime.md). The lifted code is compiled with the same definitions
+# (README.md, -DQILIN_BRINGUP). The lifted code is compiled with the same definitions
 # (wheeler_game's, and the player kit's build-flags.txt).
 option(QILIN_BRINGUP "Note the guest instruction of each access in the game build" OFF)
 option(QILIN_PLAYER_KIT "Build the player kit (tools/player-kit): the game's program without the lifted code as one archive, for the downloads" OFF)
@@ -600,6 +608,10 @@ endif()
 # memory accesses checked.
 set(QILIN_GEN_DIR "" CACHE PATH "qilin lift output directory")
 if(QILIN_GEN_DIR)
+    # The game's lift too: without it the build would only fail at the link, on every function.
+    if(NOT EXISTS "${QILIN_GEN_DIR}/table.cpp")
+        message(FATAL_ERROR "Run qilin lift <disc>/1ST_READ.BIN --out ${QILIN_GEN_DIR} before building")
+    endif()
     if(NOT EXISTS "${QILIN_GEN_DIR}/arm_table.cpp")
         message(FATAL_ERROR "Run qilin armlift <disc>/1ST_READ.BIN --out ${QILIN_GEN_DIR} before building")
     endif()
@@ -645,6 +657,9 @@ if(QILIN_GEN_DIR)
         # stop, or loop for ever), and the code after such a call is still emitted.
         target_compile_options(wheeler PRIVATE /wd4702)
     endif()
+elseif(QILIN_WATCH)
+    # (Otherwise the option would be accepted and do nothing: it watches the lifted game.)
+    message(FATAL_ERROR "QILIN_WATCH watches the lifted game's stores: configure it with QILIN_GEN_DIR")
 endif()
 
 # ---- Tests (no game files needed) ----
@@ -653,6 +668,10 @@ add_executable(qilin_tests recomp/tests/tests.cpp dreamcast/src/clock.cpp recomp
 target_link_libraries(qilin_tests PRIVATE qilin_core qilin_runtime qilin_platform wheeler_port qilin_warnings)
 target_include_directories(qilin_tests PRIVATE dreamcast/src)
 qilin_tool(qilin_tests)
+# The port's own hardware, alone (wheeler/tests/port_test.cpp): the real-time clock's registers.
+add_executable(wheeler_port_test wheeler/tests/port_test.cpp recomp/runtime/dispatch.cpp recomp/runtime/system.cpp recomp/runtime/bus.cpp)
+target_link_libraries(wheeler_port_test PRIVATE qilin_runtime qilin_platform wheeler_port qilin_warnings)
+add_test(NAME wheeler_port_test COMMAND wheeler_port_test)
 add_test(NAME qilin_tests COMMAND qilin_tests)
 
 # Lifted code, run, with no game files: small SH-4 and ARM programs written for the purpose

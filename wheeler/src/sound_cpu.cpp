@@ -1,12 +1,32 @@
-// AICA sound CPU and interrupt controller, adapted from the Qilin MSR port.
+// AICA sound CPU and interrupt controller, adapted from Metropolis Street
+// Racer's (msr/src/sound_cpu.cpp, kept in step). Runtime code: no std::format.
+//
+// The sound CPU's side of the chip, from the AICA's published register map:
+//   0x2890, 0x2894, 0x2898  timers A, B, C: bits 7-0 the count, bits 10-8 the
+//                           prescale (a tick every 2^n samples, 44.1 kHz);
+//                           counting up, a wrap from 0xFF sets the pending bit
+//                           6, 7 or 8.
+//   0x289C  SCIEB  the sound CPU's interrupt enables (bits 0-10)
+//   0x28A0  SCIPD  its pending interrupts (the SH-4 writes bit 5 to raise one)
+//   0x28A4  SCIRE  write ones to clear pending bits
+//   0x28A8, 0x28AC, 0x28B0  SCILV0-2: bit i of SCILVk is bit k of source i's
+//                           level (sources 7 and up share bit 7's)
+//   0x28B4  MCIEB, 0x28B8 MCIPD, 0x28BC MCIRE: the same for the SH-4's
+//                           interrupt; the sound CPU writes MCIPD bit 5 to raise it
+//   0x2D00  INTREQ  (the sound CPU reads) the level of the interrupt taken
+//   0x2D04  INTCLEAR (it writes 1) the end of it: the next can come
+// The driver's FIQ handler (0x244 in MANATEE.DRV) reads INTREQ, switches on
+// the level (2: timer A, 5: the SH-4's interrupt), acknowledges in SCIRE and
+// ends with INTCLEAR.
 #include "sound_cpu.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
+#include <iterator>
 #include <cstdio>
-#include <cstdlib>
 #include <mutex>
 #include <thread>
 
@@ -36,10 +56,12 @@ namespace {
 constexpr uint64_t kRate = 44100;
 constexpr uint32_t kTimer = 0x2890u, kSciEb = 0x289Cu, kSciPd = 0x28A0u, kSciRe = 0x28A4u, kSciLv = 0x28A8u;
 constexpr uint32_t kMciEb = 0x28B4u, kMciPd = 0x28B8u, kMciRe = 0x28BCu, kIntReq = 0x2D00u, kIntClear = 0x2D04u;
+constexpr uint32_t kReset = 0x2C00u, kResetBit = 1u;
 constexpr uint32_t kFromSh4 = 1u << 5;
 constexpr uint32_t kFiqReturn = 0xFFFFFFF0u;  // where the FIQ handler "returns" to: no code is there
 
 std::mutex g_lock;  // the registers below, shared by the SH-4's thread and the sound CPU's
+std::condition_variable g_wake;
 struct Timer {
     uint32_t count = 0, prescale = 0;
     uint64_t at = 0;  // the sample the count was taken at
@@ -47,11 +69,30 @@ struct Timer {
 uint32_t g_scieb = 0, g_scipd = 0, g_scilv[3] = {}, g_mcieb = 0, g_mcipd = 0;
 uint32_t g_level = 0;        // INTREQ: the level of the interrupt being taken
 bool g_in_service = false;   // between taking an interrupt and INTCLEAR
-std::atomic<bool> g_running{false};
-std::thread g_worker;
-std::size_t g_driver_size = 0;
+// An ARM bus access and a reset write must not overlap. Reset goes through
+// the register hook before AICA takes its mixer lock. Recursive for an ARM
+// access to its own reset register.
+std::recursive_mutex g_arm_bus;
+uint32_t g_reset = kResetBit;  // protected by g_lock
+bool g_worker_started = false;
+std::size_t g_driver_size = 0;  // the lifted driver's length, for its SHA-256 at each start
+std::atomic<uint64_t> g_generation{0};
+thread_local uint64_t g_active_generation = 0;  // set only on the ARM worker
+struct Reset {};
+
+bool reset_pending() {
+    return g_active_generation && g_active_generation != g_generation.load(std::memory_order_acquire);
+}
+
+void check_reset() {
+    if (reset_pending()) throw Reset{};
+}
 
 uint64_t samples_now() { return dreamcast::samples_at(dreamcast::guest_ns(), kRate); }
+
+void notify_main_cpu() {
+    if (g_mcipd & g_mcieb) dreamcast::raise_external_event(1);
+}
 
 // The timers brought up to `now`: each wrap sets its pending bit.
 void tick(uint64_t now) {
@@ -61,7 +102,13 @@ void tick(uint64_t now) {
         t.at = now;
         if (!ticks) continue;
         const uint64_t total = t.count + ticks;
-        if (total > 0xFFu) g_scipd |= 1u << (6 + k);
+        if (total > 0xFFu) {
+            const uint32_t bit = 1u << (6 + k);
+            g_scipd |= bit;
+            const bool newly_pending = !(g_mcipd & bit);
+            g_mcipd |= bit;
+            if (newly_pending && (g_mcieb & bit)) notify_main_cpu();
+        }
         t.count = static_cast<uint32_t>(total & 0xFFu);
     }
 }
@@ -104,19 +151,24 @@ void take_fiq(arm::Context& c) {
 
 unsigned g_idle = 0;  // polls in a row that found nothing to do
 void poll(arm::Context& c) {
-    if (!g_running.load(std::memory_order_relaxed)) arm::stop(arm::Stop::Unsupported, 0, 0);  // reset again: stop
+    check_reset();
     if (c.control & arm::kFiqDisable) return;
     unsigned level = 0;
-    uint64_t wait = 0;
     {
-        std::lock_guard held(g_lock);
+        std::unique_lock held(g_lock);
+        check_reset();
         const uint64_t now = samples_now();
         tick(now);
         if (due(level)) {
             g_level = level, g_in_service = true;
         } else {
             level = 8;
-            if (++g_idle >= 256) wait = samples_to_next_wrap(now);
+            if (++g_idle >= 256) {
+                g_idle = 0;
+                const uint64_t ns = std::min<uint64_t>(samples_to_next_wrap(now) * 1'000'000'000u / kRate, 1'000'000u);
+                // A write can raise an interrupt or bring a timer deadline forward.
+                g_wake.wait_for(held, std::chrono::nanoseconds(ns));
+            }
         }
     }
     if (level != 8) {
@@ -124,20 +176,53 @@ void poll(arm::Context& c) {
         take_fiq(c);
         return;
     }
-    // The driver only waits: sleep until the next timer's wrap (at most a millisecond), so a
-    // waiting driver doesn't hold a host core.
-    if (wait) {
-        g_idle = 0;
-        const uint64_t ns = std::min<uint64_t>(wait * 1'000'000'000u / kRate, 1'000'000u);
-        std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
+}
+
+void run();
+
+void access_reset(bool write, uint32_t& v, unsigned shift, uint32_t mask) {
+    const std::lock_guard bus(g_arm_bus);
+    const std::lock_guard held(g_lock);
+    if (!write) {
+        v = (g_reset & mask) >> shift;
+        return;
     }
+    const uint32_t previous = g_reset;
+    g_reset = (g_reset & ~mask) | ((v << shift) & mask);
+    if (!((previous ^ g_reset) & kResetBit)) return;
+    // Katana uploads the program to address zero before releasing the reset: only the driver
+    // that was lifted may run. Checked here, at the release, on the SH-4's thread: the guest
+    // is sound RAM's only writer and can't change it during this store, and the sound CPU is
+    // still held. (Checked later on the sound CPU's thread, the guest's next stores could
+    // race the hash.) A mismatch stops the guest, with its backtrace.
+    if (!(g_reset & kResetBit) && qilin::sha256_hex({dreamcast::sound_ram(), g_driver_size}) != arm::g_driver_sha256) {
+        g_reset = previous;
+        rt::log("wheeler: the sound RAM at reset release does not hold the lifted driver");
+        throw rt::Stop{rt::Stop::Unsupported, 0, 0x00702C00u};
+    }
+    g_in_service = false;
+    g_level = 0;
+    g_generation.fetch_add(1, std::memory_order_release);
+    if (!(g_reset & kResetBit) && !g_worker_started) {
+        std::thread(run).detach();
+        g_worker_started = true;
+    }
+    g_wake.notify_one();
 }
 
 // The registers both sides see; anything else is the chip's register file.
 bool access(uint32_t off, bool write, uint32_t& v, unsigned size) {
-    const bool ours = (off >= kTimer && off < kMciRe + 4) || off == kIntReq || off == kIntClear;
+    const uint32_t lane = off & 3u;
+    off &= ~3u;
+    const bool ours = (off >= kTimer && off <= kMciRe) || off == kIntReq || off == kIntClear || off == kReset;
     if (!ours) return false;
-    if (size != 4 && size != 2 && size != 1) throw rt::Stop{rt::Stop::Unsupported, 0, off};
+    if ((size != 4 && size != 2 && size != 1) || (lane & (size - 1))) throw rt::Stop{rt::Stop::Unsupported, 0, off + lane};
+    const unsigned shift = lane * 8;
+    const uint32_t mask = (size == 1 ? 0xFFu : size == 2 ? 0xFFFFu : 0xFFFFFFFFu) << shift;
+    if (off == kReset) {
+        access_reset(write, v, shift, mask);
+        return true;
+    }
     std::lock_guard held(g_lock);
     tick(samples_now());
     if (!write) {
@@ -151,89 +236,132 @@ bool access(uint32_t off, bool write, uint32_t& v, unsigned size) {
         else if (off == kMciPd) v = g_mcipd;
         else if (off == kIntReq) v = g_level;
         else v = 0;
+        v = (v & mask) >> shift;
         return true;
     }
+    v = (v << shift) & mask;
+    const auto merge = [&](uint32_t previous, uint32_t valid) { return ((previous & ~mask) | v) & valid; };
     if (off >= kTimer && off < kSciEb) {
         Timer& t = g_timer[(off - kTimer) / 4];
-        t.count = v & 0xFFu;
-        if (size >= 2) t.prescale = (v >> 8) & 7u;
-    } else if (off == kSciEb) g_scieb = v & 0x7FFu;
+        const uint32_t value = merge(t.prescale << 8 | t.count, 0x7FFu);
+        t.count = value & 0xFFu;
+        t.prescale = value >> 8;
+    } else if (off == kSciEb) g_scieb = merge(g_scieb, 0x7FFu);
     else if (off == kSciPd) g_scipd |= v & kFromSh4;  // only the SH-4's interrupt can be raised by writing
     else if (off == kSciRe) g_scipd &= ~v;
-    else if (off >= kSciLv && off < kMciEb) g_scilv[(off - kSciLv) / 4] = v & 0xFFu;
-    else if (off == kMciEb) g_mcieb = v & 0x7FFu;
-    else if (off == kMciPd) {
+    else if (off >= kSciLv && off < kMciEb) {
+        uint32_t& level = g_scilv[(off - kSciLv) / 4];
+        level = merge(level, 0xFFu);
+    } else if (off == kMciEb) {
+        const uint32_t previously_enabled = g_mcieb;
+        g_mcieb = merge(g_mcieb, 0x7FFu);
+        if ((g_mcieb & ~previously_enabled) & g_mcipd) notify_main_cpu();
+    } else if (off == kMciPd) {
         if ((v & kFromSh4) && (g_mcieb & kFromSh4)) dreamcast::raise_external_event(1);  // the SH-4's interrupt
         g_mcipd |= v & kFromSh4;
     } else if (off == kMciRe) g_mcipd &= ~v;
     else if (off == kIntClear) {
         if (v & 1u) g_in_service = false, g_level = 0;
     }
+    g_wake.notify_one();
     return true;
 }
 
 // The chip's registers are 16 bits wide, one to each 32-bit word; the driver also reads and
-// writes them a byte or a half at a time (0x2001, the high byte of a DSP register's word). Those go
-// through the word: read, the bytes in place, written back.
+// writes them a byte or a half at a time (0x2001, the high byte of a DSP register's word).
+// Preserve access width so byte writes merge under the same lock as word writes.
 uint32_t reg_read(uint32_t off, unsigned n) {
-    uint32_t v = 0;
-    if (access(off, false, v, n)) return v;
-    if (n == 4 && !(off & 3u)) return rt::bus_read(0x00700000u + off, 4);
-    if ((n != 1 && n != 2) || (off & (n - 1u))) arm::stop(arm::Stop::Unsupported, arm::g_pc, off);
-    const uint32_t word = rt::bus_read(0x00700000u + (off & ~3u), 4);
-    return (word >> ((off & 3u) * 8)) & (n == 1 ? 0xFFu : 0xFFFFu);
+    if ((n != 1 && n != 2 && n != 4) || (off & (n - 1u))) arm::stop(arm::Stop::Unsupported, arm::g_pc, off);
+    const std::lock_guard held(g_arm_bus);
+    check_reset();
+    return rt::bus_read(0x00700000u + off, n);
 }
 void reg_write(uint32_t off, uint32_t v, unsigned n) {
-    if (access(off, true, v, n)) return;
-    if (n == 4 && !(off & 3u)) return rt::bus_write(0x00700000u + off, v, 4);
-    if ((n != 1 && n != 2) || (off & (n - 1u))) arm::stop(arm::Stop::Unsupported, arm::g_pc, off);
-    const uint32_t shift = (off & 3u) * 8, mask = (n == 1 ? 0xFFu : 0xFFFFu) << shift;
-    const uint32_t word = rt::bus_read(0x00700000u + (off & ~3u), 4);
-    rt::bus_write(0x00700000u + (off & ~3u), (word & ~mask) | ((v << shift) & mask), 4);
+    if ((n != 1 && n != 2 && n != 4) || (off & (n - 1u))) arm::stop(arm::Stop::Unsupported, arm::g_pc, off);
+    const std::lock_guard held(g_arm_bus);
+    check_reset();
+    rt::bus_write(0x00700000u + off, v, n);
+    g_idle = 0;
 }
 
-void run() {
+void execute() {
+    // (The driver in sound RAM was checked at the reset's release: access_reset.)
+    {
+        const std::lock_guard bus(g_arm_bus);
+        if (reset_pending()) return;
+    }
     arm::Context c;
+    g_idle = 0;
+    arm::g_pc = 0;
     try {
         qilin::armgen::arm_000000(c);
-        rt::log("wheeler: the sound driver's start-up returned (%08X)", c.ret);
+        if (!reset_pending()) rt::fatal("the sound driver's start-up returned unexpectedly (%08X)", c.ret);
+    } catch (const Reset&) {
+        return;
     } catch (const arm::Stop& s) {
-        if (!g_running.load()) return;  // reset again
+        if (reset_pending()) return;
         static constexpr const char* kKind[] = {"an access nothing handles", "an instruction this core doesn't run",
                                                 "a jump to no function", "a return to an unexpected address",
                                                 "an operation the port doesn't support"};
-        rt::log("wheeler: the sound driver stopped: %s at %06X (value %08X)", kKind[s.kind], s.pc, s.value);
-        for (int i = 0; i < 16; ++i) std::fprintf(stderr, "  r%-2d %08X%s", i, c.r[i], i % 4 == 3 ? "\n" : "");
-        std::_Exit(3);
+        static_assert(std::size(kKind) == arm::Stop::Unsupported + 1, "a name for each of arm::Stop's kinds");
+        rt::log("wheeler: the sound driver stopped: %s at %06X (value %08X)", s.kind < std::size(kKind) ? kKind[s.kind] : "a stop of an unknown kind",
+                s.pc, s.value);
+        for (std::FILE* out : {stderr, rt::log_file()}) {
+            if (!out) continue;
+            for (int i = 0; i < 16; ++i) std::fprintf(out, "  r%-2d %08X%s", i, c.r[i], i % 4 == 3 ? "\n" : "");
+        }
+        rt::end(3);
+    } catch (const rt::Stop& s) {
+        if (reset_pending()) return;
+        rt::log("wheeler: the sound driver hit a bus error at ARM PC %06X", arm::g_pc);
+        for (std::FILE* out : {stderr, rt::log_file()}) {
+            if (out) rt::report(out, s, nullptr);
+        }
+        rt::end(3);
     }
 }
 
-void start() {
-    // Katana uploads the program to address zero before releasing ARM reset.
-    if (qilin::sha256_hex({dreamcast::sound_ram(), g_driver_size}) != arm::g_driver_sha256)
-        throw rt::Stop{rt::Stop::Unsupported, 0, 0x00702C00u};
-    arm::g_ram = dreamcast::sound_ram();
-    arm::g_reg_read = reg_read;
-    arm::g_reg_write = reg_write;
-    arm::g_poll = poll;
-    g_running.store(true, std::memory_order_relaxed);
-    g_worker = std::thread(run);
-}
-
-void stop() {
-    g_running.store(false, std::memory_order_relaxed);
-    if (g_worker.joinable()) g_worker.join();
+void run() {
+    for (;;) {
+        {
+            std::unique_lock held(g_lock);
+            g_wake.wait(held, [] {
+                return !(g_reset & kResetBit) && g_active_generation != g_generation.load(std::memory_order_relaxed);
+            });
+            g_active_generation = g_generation.load(std::memory_order_relaxed);
+        }
+        execute();
+    }
 }
 
 }  // namespace
 
 Session::Session(std::size_t driver_size) {
+    // The release's hash reads this much of sound RAM (2 MB): more would read past it.
+    constexpr std::size_t kSoundRamBytes = 2u << 20;
+    if (driver_size > kSoundRamBytes)
+        rt::fatal("a sound driver of %zu bytes, which sound RAM (%zu bytes) can't hold", driver_size, kSoundRamBytes);
     g_driver_size = driver_size;
-    dreamcast::set_sound_cpu({start, access, stop});
+    arm::g_ram_read = [](uint32_t off, unsigned size) {
+        const std::lock_guard held(g_arm_bus);
+        check_reset();
+        return rt::bus_read(0x00800000u + off, size);
+    };
+    arm::g_ram_write = [](uint32_t off, uint32_t value, unsigned size) {
+        const std::lock_guard held(g_arm_bus);
+        check_reset();
+        rt::bus_write(0x00800000u + off, value, size);
+        g_idle = 0;
+    };
+    arm::g_reg_read = reg_read;
+    arm::g_reg_write = reg_write;
+    arm::g_poll = poll;
+    dreamcast::set_sound_cpu({access});
 }
 
 Session::~Session() {
-    stop();
+    // The worker is process-lifetime (it waits for the next reset release);
+    // unhooking stops the chip from reaching it.
     dreamcast::set_sound_cpu({});
 }
 

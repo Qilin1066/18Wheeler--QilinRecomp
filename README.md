@@ -42,6 +42,8 @@ build-game/wheeler "/path/to/disc.cue"
 
 With Visual Studio, the executables are `build/Release/qilin.exe` and `build-game/Release/wheeler.exe`. Use `QILIN_HEADLESS=1` to trace startup without a window. `-DQILIN_BRINGUP=ON` records the guest instruction at each tracked memory access for stop reports. The Windows runtime writes `wheeler.log` under `%LOCALAPPDATA%\qilin\wheeler`.
 
+Other CMake options: `-DQILIN_SANITIZE=address,undefined` (GCC and Clang) builds everything with those sanitizers, as CI's `linux-x64-asan-ubsan` job does; `-DQILIN_HOST=OFF` leaves out SDL3, Vulkan and the game (CI's ThreadSanitizer job builds `dreamcast_clock_test` so); `-DQILIN_PLAYER_KIT=ON` builds the downloads' `libwheeler_kit.a` and `build-flags.txt` (`tools/player-kit`); `-DQILIN_WATCH=ON` (with `QILIN_GEN_DIR` and `QILIN_BRINGUP`) enables the `QILIN_WATCH` switch below.
+
 Keep `disc/` and `gen/` local. The player kit uses the same extraction and lift commands for both processors, then compiles the generated sources on the player's computer.
 
 ## Gameplay smoke tests
@@ -62,6 +64,32 @@ The headless runtime also accepts these options directly.
 | `QILIN_SHOT` | `frames,@600,840,1440` | Write just those pictures as PPM files. To sample regularly, use `frames,30,600-1500`. |
 | `QILIN_DUMP` | `memory,600,1440` | Write a main RAM dump at each listed picture. |
 | `QILIN_WAV` | `mix.wav` | Record the stereo mix as 44.1 kHz, 16-bit PCM. |
+| `QILIN_SCREEN` | `640x480` | The headless screen's size, 64 to 8192 each way (1280x960 if not set). Ignored with a window. |
+| `QILIN_SCALE` | `1` | Host pixels per Dreamcast pixel, 1 to 8, over the settings file's `scale`. |
+| `QILIN_SAVE_DIR` | `D:\scratch\profile` | The data folder (settings, VMU and flash images, log) in place of `%LOCALAPPDATA%\qilin\wheeler`, `~/Library/Application Support/qilin/wheeler` or `$XDG_DATA_HOME/qilin/wheeler`. |
+
+Development switches, read at start-up. Those marked *set* are on when the variable is set to anything; the others are on when it is set and does not start with `0`.
+
+| Setting | Effect |
+| --- | --- |
+| `QILIN_DUMP_SCENE=<picture>` | Print every strip of the first render at or after that picture to stderr. |
+| `QILIN_TRACE_RENDERS` (*set*) | Log each render's frame buffer, format and clip, and textures read from where a render wrote. |
+| `QILIN_TRACE_BUS` (*set*) | Log every guest access to a mapped device. |
+| `QILIN_TRACE_MAPLE` (*set*) | Log each Maple frame the game sends. |
+| `QILIN_TRACE_SOUND` (*set*) | Log each sound-driver command. |
+| `QILIN_TRACE_GDROM` | Log every GD-ROM system call with its arguments, result and caller. |
+| `QILIN_TRACE_FLASH` | Log every FLASHROM system call and its caller. |
+| `QILIN_INPUT_LOG` (*set*) | Log every change of the pads' buttons. |
+| `QILIN_PRESENT_STATS` | Log presentation counts and timeouts every 10 seconds, not only when something timed out. |
+| `QILIN_SOUND_STATS` | Log the sound queue's statistics every 10 seconds, not only when the sound ran dry or dropped. |
+| `QILIN_SORT_BY_TRIANGLE` (*set*) | Sort the translucent list by triangle instead of per pixel. |
+| `QILIN_NO_DYNAMIC_BLEND` | Do not use `VK_EXT_extended_dynamic_state3` blend state, for a driver that misbehaves with it. |
+| `QILIN_NO_PRESENT_WAIT` | Do not use `VK_KHR_present_wait`, for a driver that misbehaves with it. |
+| `QILIN_PARTIAL_DISC` | Run an extracted folder that lacks some of `disc.json`'s files; the missing files read as zeros. |
+| `QILIN_WATCH=<from>[-<to>]` | Log each instruction storing into that range of guest memory (hex). Needs a build with `-DQILIN_WATCH=ON -DQILIN_BRINGUP=ON`. |
+| `QILIN_REQUIRE_GRAPHICS` (*set*) | Make `qilin_vktest`, `qilin_padtest` and `dreamcast_render_test` fail instead of skipping when there is no Vulkan 1.3 device or display. |
+| `QILIN_LOG=console` | iOS only: keep messages on the console instead of `log.txt` in the data folder. |
+| `QILIN_IOS_SELFTEST` | iOS only: the Simulator self test that `tools/player-kit/check-ios-kit.sh` runs. |
 
 ## Base
 

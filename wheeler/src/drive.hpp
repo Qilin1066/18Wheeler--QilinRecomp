@@ -40,12 +40,21 @@ public:
     // One data sector's 2048 bytes into `out`; false (with `error()`) if the
     // sector isn't a data sector the disc has.
     virtual bool read(uint32_t sector, uint8_t* out) = 0;
+    // A batch of contiguous data sectors. Disc images can batch track reads;
+    // extracted folders may cross several individual files.
+    virtual bool read_many(uint32_t sector, uint32_t count, uint8_t* out);
+    // Read ahead for the active stream. A miss or speculative read error
+    // leaves the output untouched; the caller reads the requested range normally.
+    static constexpr uint32_t kStreamBatchSectors = 16;
+    virtual void prefetch(uint32_t, uint32_t) {}
+    virtual bool read_prefetched(uint32_t, uint32_t, uint8_t*) { return false; }
+    virtual void discard_prefetch() {}
     virtual std::vector<DriveTrack> tracks() const = 0;
     // The disc image, for CD audio (sound.cpp), or nullptr.
     virtual const qilin::GdRom* image() const { return nullptr; }
     const std::string& error() const { return error_; }
 
-    static std::unique_ptr<Drive> of_image(const qilin::GdRom& disc);
+    static std::unique_ptr<Drive> of_image(qilin::GdRom disc);
     // A folder of extracted files: nullptr (with `why`) if it can't be served.
     static std::unique_ptr<Drive> of_folder(const std::filesystem::path& folder, std::string& why);
 

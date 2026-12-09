@@ -73,6 +73,22 @@ struct JumpReturn {
     uint32_t resume;
 };
 
+// A section start-up copies below the load address and runs there. The analysis image holds it at
+// both addresses, so PC-relative references from either copy lift correctly.
+struct StartupCopy {
+    uint32_t source = 0;       // where it is in the file, as loaded at kBootFileAddress
+    uint32_t destination = 0;  // where start-up copies it, below kBootFileAddress
+    uint32_t end = 0;          // one past its copy's last byte (0: no copy)
+};
+
+// A command dispatch table in an ARM sound driver (arm/lifter.hpp's DispatchTable): its entries
+// become functions where the driver's own code gives no edge to them.
+struct ArmDispatchTable {
+    uint32_t base;
+    uint32_t count;
+    bool relative_words;  // unsigned 16-bit displacements from base, or absolute 32-bit addresses
+};
+
 // Programs recognised by their original SHA-256.
 struct KnownBuild {
     std::string_view sha256;
@@ -107,6 +123,8 @@ struct KnownBuild {
     std::span<const JumpReturn> jump_returns = {};
     uint32_t sound_driver_offset = 0;  // ARM program embedded in this boot file
     uint32_t sound_driver_size = 0;
+    std::span<const ArmDispatchTable> sound_dispatch_tables = {};  // in that driver (qilin armlift)
+    StartupCopy startup_copy = {};
 };
 const KnownBuild* known_build(std::string_view sha256_hex);
 std::span<const KnownBuild> known_builds();

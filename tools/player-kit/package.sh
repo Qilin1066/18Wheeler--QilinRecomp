@@ -9,6 +9,7 @@
 #                   toolchain/ (llvm-mingw, trimmed)
 # The launcher builds from the player's 1ST_READ.BIN at first run.
 set -eu
+[ $# -eq 3 ] || { echo "usage: tools/player-kit/package.sh wheeler <version> <out.zip>" >&2; exit 2; }
 game=$1
 version=$2
 out=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
@@ -17,6 +18,7 @@ root=$(cd "$here/../.." && pwd)
 . "$here/games.sh"
 build=${BUILD_DIR:-$root/build-player-kit}
 stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT   # however it ends: a failure part-way left hundreds of MB behind
 pkg="$stage/$PACKAGE"
 
 # shellcheck disable=SC2086

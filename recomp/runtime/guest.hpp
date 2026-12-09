@@ -409,16 +409,26 @@ inline uint32_t fcnvds(uint64_t n) { return out(static_cast<float>(f64(in(n))));
 // thread runs at a time.
 inline constexpr unsigned kFrameSteps = 16;
 inline double g_frame_share = 1.0;
+// The nominal share reconstructs the game's unscaled step. The elapsed
+// share apportions it by the same time the race's physics uses.
+inline double g_frame_elapsed_share = -1.0;
+inline double g_frame_step_total[kFrameSteps] = {};
+
+inline void reset_frame_steps() {
+    g_frame_elapsed_share = -1.0;
+    for (double& total : g_frame_step_total) total = 0.0;
+}
+
 inline uint32_t frame_step(unsigned site, uint32_t n) {
     const double share = g_frame_share;
     if (share == 1.0) return ftrc_s(n);
-    static double total[kFrameSteps] = {};  // the game's steps shared out so far, the whole numbers given
     const double whole = static_cast<int32_t>(ftrc(static_cast<double>(f32(in(n)) * static_cast<float>(1.0 / share))));
     const auto toward_zero = [](double v) { return v >= 0 ? std::floor(v + 1e-6) : std::ceil(v - 1e-6); };
-    const double before = toward_zero(total[site]);
-    total[site] += whole * share;
-    const double after = toward_zero(total[site]);
-    if (std::fabs(total[site]) > 1e6) total[site] -= after;  // keep the fraction; the whole numbers are given
+    double& total = g_frame_step_total[site];
+    const double before = toward_zero(total);
+    total += whole * (g_frame_elapsed_share >= 0 ? g_frame_elapsed_share : share);
+    const double after = toward_zero(total);
+    if (std::fabs(total) > 1e6) total -= after;  // keep the fraction
     return static_cast<uint32_t>(static_cast<int64_t>(after - before));
 }
 
@@ -568,11 +578,11 @@ inline void poll_irq(Context& c, uint32_t r15) {
     g_irq_service(c);
 }
 // A wait loop's head (KnownBuild::idle): only an interrupt can end the loop, so with none
-// pending the host thread waits for one to be raised (wake_idle), at most a millisecond, then
-// polls. Guest time is the host's, so the game sees no difference; the host's CPU isn't burnt.
+// pending, the runtime waits for an interrupt. The video and timer deadlines
+// wake it even while the game is parked.
 void idle_wait();
-// Called whenever g_irq_pending is set: ends an idle_wait at once.
-void wake_idle();
+// Ask the guest thread to service interrupts at its next poll and wake it if parked.
+void request_irq_poll();
 #ifndef QILIN_CHECKED_MEMORY
 #define QILIN_IDLE(r15)                                                                                    \
     do {                                                                                                   \
@@ -588,6 +598,7 @@ void wake_idle();
 inline void set_sr(Context& c, uint32_t v, uint32_t pc) {
     v &= kSrBits;
     if (!(v & kSrMd) || (v & kSrFd)) throw Stop{Stop::Unsupported, pc, v};
+    // Clearing BL or lowering IMASK can let a waiting interrupt in (18 Wheeler's fix).
     const bool unblocked = (c.sr & kSrBl) && !(v & kSrBl);
     if (g_irq_waiting && (unblocked || ((v >> 4) & 15u) < ((c.sr >> 4) & 15u)))
         g_irq_pending.store(true, std::memory_order_seq_cst);

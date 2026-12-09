@@ -84,15 +84,30 @@ uint32_t read(uint32_t a, unsigned n) {
     return r->value;
 }
 
+// A write to a register the port knows but can't follow: said as that, not as an unknown one.
+[[noreturn]] void unfollowable(const Register& r, uint32_t v, unsigned n) {
+    if (r.kind == Kind::Fixed)
+        rt::log("wheeler: the game writes %s at %08X (%u bytes, value %08X), which the port keeps fixed", r.name, r.address, n, v);
+    else
+        rt::log("wheeler: the game writes %s at %08X (%u bytes, value %08X), setting bits %08X the port can't follow", r.name,
+                r.address, n, v, v & r.forbid);
+    throw rt::Stop{rt::Stop::Unsupported, 0, r.address};  // the bus names the instruction
+}
+
 void write(uint32_t a, uint32_t v, unsigned n) {
     Register* r = find(a);
-    if (!r || r->size != n || r->kind == Kind::Fixed || (v & r->forbid)) unknown(a, true, v, n);
+    if (!r || r->size != n) unknown(a, true, v, n);
+    if (r->kind == Kind::Fixed || (v & r->forbid)) unfollowable(*r, v, n);
     if (a == kMmucr && (v & 4u)) {
         for (auto& entry : g_itlb) entry.ptel &= ~kValid;
         for (auto& entry : g_utlb) entry.ptel &= ~kValid;
         v &= ~4u;
     }
+    // A new timer priority can unmask a timer's interrupt already due (dreamcast/src/sh4.cpp
+    // reads IPRA): the next poll looks, as Metropolis Street Racer's port does.
+    const bool timer_priority_changed = a == 0xFFD00004u && r->value != v;
     r->value = v;
+    if (timer_priority_changed) rt::request_irq_poll();
 }
 
 void load_tlb() {

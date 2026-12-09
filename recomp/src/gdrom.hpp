@@ -7,7 +7,7 @@
 // ISO 9660 file system follows, whose sector numbers count from the start of
 // the disc, not of the area.
 //
-// Two image formats are read:
+// Three image formats are read:
 //  - Redump's CUE sheet with one BIN file per track. The sheet marks the
 //    areas with "REM SINGLE-DENSITY AREA" and "REM HIGH-DENSITY AREA"; a
 //    sheet without them is refused. Each BIN holds its track's pregap, so the
@@ -69,7 +69,7 @@ struct GdFile {
 // starts with none open.
 struct GdReader {
     std::ifstream file;
-    std::shared_ptr<GdChd> chd;  // a .chd's: opened at the first read, kept with its last hunk
+    std::shared_ptr<GdChd> chd;  // a .chd's: opened at the first read, with a small hunk cache
     size_t track = SIZE_MAX;  // the open file's track (an index into GdRom::tracks); SIZE_MAX: none
     uint32_t next = 0;        // the sector the file is positioned at
     GdReader() = default;

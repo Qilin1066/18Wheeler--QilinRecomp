@@ -105,6 +105,7 @@ std::vector<uint32_t> ArmLifter::branch_table(uint32_t pc) const {
             // masked elsewhere) and no table of branches at the base: a jump into the straight-line
             // code there. Every word up to the block's end (an unconditional jump other than b, at
             // most 64) is an entry; the emitted switch stops on any other value.
+            if (!image_.mapped(base)) return {};  // `add rP, pc, #k` past the driver: no code there
             if (const Insn first = decode(image_.u32(base)); !(first.op == Op::b && first.cond == 14)) {
                 std::vector<uint32_t> t;
                 for (uint32_t a = base; t.size() < 64; a += 4) {
@@ -254,7 +255,9 @@ void ArmLifter::run(std::span<const DispatchTable> dispatch) {
         const uint32_t width = table.relative_words ? 2u : 4u;
         for (uint32_t i = 0; i < table.count; ++i) {
             const uint32_t entry = table.base + i * width;
-            if (!image_.mapped(entry & ~3u)) break;
+            if (!image_.mapped(entry & ~3u))  // the known-build table is wrong: its entries would be lost
+                throw std::runtime_error(std::format("ARM dispatch table at {:#x}: entry {} of {} lies past the driver's end ({} bytes)",
+                                                     table.base, i, table.count, image_.bytes.size()));
             literals_.insert(entry & ~3u);
             const uint32_t word = image_.u32(entry & ~3u);
             const uint32_t target = table.relative_words ? table.base + ((word >> ((entry & 2u) * 8)) & 0xFFFFu) : word;
@@ -378,6 +381,10 @@ std::string ArmLifter::emit(const ArmFunction& f) const {
         }
         case Op::ldm: case Op::stm: {
             const unsigned n = static_cast<unsigned>(std::popcount(in.list));
+            if (n == 0) {  // no registers: unpredictable on this core (and `base - (4n - 4)` would wrap)
+                body = std::format("rt::stop(rt::Stop::Undefined, {}, {});  // an empty register list", hex(pc), hex(in.word));
+                break;
+            }
             std::string first;
             if (in.up) first = in.pre ? "base + 4" : "base";
             else first = in.pre ? std::format("base - {}", 4 * n) : std::format("base - {}", 4 * n - 4);

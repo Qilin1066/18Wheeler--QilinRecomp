@@ -63,8 +63,6 @@ public:
                 }
                 body += std::format("{}:\n    QILIN_TICK({});\n{}", label(pc), hex(pc), poll(pc));
                 const Insn in = cfg_.insn(pc);
-                used_ |= gpr_uses(in);
-                written_ |= sh4::gpr_writes(in);
                 if (const std::string code = fp_statement(in, pc); code != ";") body += "    " + code + "\n";
                 expected = after;
                 continue;
@@ -73,8 +71,6 @@ public:
             if (targets_.contains(pc)) body += std::format("{}:\n    QILIN_TICK({});\n{}", label(pc), hex(pc), poll(pc));
             else if (!expected) throw Fail{pc, "internal: code with no way in"};
             const Insn in = cfg_.insn(pc);
-            used_ |= gpr_uses(in);
-            written_ |= sh4::gpr_writes(in);
             if (sh4::spec(in.op).flags & sh4::kBranch) {
                 expected = branch(body, in, pc);
             } else {
@@ -116,6 +112,14 @@ private:
         // A function whose floating-point mode isn't proven everywhere is lifted with the mode read
         // at run time (see fp_statement), and checks it where it calls out or returns.
         dynamic_ = is_dynamic(f_);
+        // Every register the function names, before any code is written: a loop's head polls with
+        // r15's local when the function has one, even where r15 is first named further on (code
+        // later in the function that moves r15 and branches back to the head).
+        for (const uint32_t pc : f_.insns) {
+            const Insn in = cfg_.insn(pc);
+            used_ |= gpr_uses(in);
+            written_ |= sh4::gpr_writes(in);
+        }
         // Calls to setjmp: a longjmp may come back to the instruction after each, in this frame or
         // (another guest thread starting there) in a new one. They need labels, and r15.
         if (setjmp_)
@@ -353,11 +357,17 @@ private:
         case Op::neg: return std::format("{} = 0u - {};", rn, rm);
         case Op::negc: return std::format("{} = rt::subc(0u, {}, t);", rn, rm);
         case Op::cmp_eq_imm: return std::format("t = r0 == {};", simm);
-        case Op::cmp_eq: return std::format("t = {} == {};", rn, rm);
-        case Op::cmp_hs: return std::format("t = {} >= {};", rn, rm);
-        case Op::cmp_hi: return std::format("t = {} > {};", rn, rm);
-        case Op::cmp_ge: return std::format("t = static_cast<int32_t>({}) >= static_cast<int32_t>({});", rn, rm);
-        case Op::cmp_gt: return std::format("t = static_cast<int32_t>({}) > static_cast<int32_t>({});", rn, rm);
+        // A register compared with itself (data decoded as code, mostly) has a known result:
+        // written as the constant, since Clang refuses a self-comparison under -Werror (as Toy Commander's).
+        case Op::cmp_eq: return rn == rm ? std::string("t = 1u; /* cmp/eq of a register with itself */") : std::format("t = {} == {};", rn, rm);
+        case Op::cmp_hs: return rn == rm ? std::string("t = 1u; /* cmp/hs of a register with itself */") : std::format("t = {} >= {};", rn, rm);
+        case Op::cmp_hi: return rn == rm ? std::string("t = 0u; /* cmp/hi of a register with itself */") : std::format("t = {} > {};", rn, rm);
+        case Op::cmp_ge:
+            return rn == rm ? std::string("t = 1u; /* cmp/ge of a register with itself */")
+                            : std::format("t = static_cast<int32_t>({}) >= static_cast<int32_t>({});", rn, rm);
+        case Op::cmp_gt:
+            return rn == rm ? std::string("t = 0u; /* cmp/gt of a register with itself */")
+                            : std::format("t = static_cast<int32_t>({}) > static_cast<int32_t>({});", rn, rm);
         case Op::cmp_pz: return std::format("t = static_cast<int32_t>({}) >= 0;", rn);
         case Op::cmp_pl: return std::format("t = static_cast<int32_t>({}) > 0;", rn);
         case Op::cmp_str: return std::format("t = rt::cmp_str({}, {});", rn, rm);
@@ -562,8 +572,6 @@ private:
         std::string slot;
         if (delayed) {
             const Insn s = cfg_.insn(pc + 2);
-            used_ |= gpr_uses(s);
-            written_ |= sh4::gpr_writes(s);
             slot = fp_statement(s, pc + 2) + " ";
             if (slot == "; ") slot.clear();  // a nop
         }

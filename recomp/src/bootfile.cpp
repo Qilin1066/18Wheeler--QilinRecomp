@@ -39,6 +39,13 @@ constexpr JumpReturn kRetailJumpReturns[] = {
     {0x8C13F0C0u, 0x8C13F0FCu},
     {0x8C13FEA0u, 0x8C13FED8u},
 };
+// Command dispatch tables in the European boot file's AM2 sound driver, by driver address.
+constexpr ArmDispatchTable kRetailSoundDispatch[] = {
+    {0x45E8, 8, false}, {0x4628, 16, true}, {0x46CC, 64, true}, {0x4774, 64, true},
+    {0x4DD4, 128, true}, {0x5394, 32, true}, {0x55E8, 16, true}, {0x5608, 16, true}, {0x5D8C, 16, true},
+    {0x5DAC, 8, true}, {0x644C, 8, true}, {0x645C, 8, true}, {0x76C4, 11, false},
+};
+// Start-up (0x8C010000) copies 0x8C010100-0x8C012160 to 0x8C004000 and runs it there.
 constexpr std::array<KnownBuild, 1> kKnownBuilds{{
     {.sha256 = "0cc3b6eae916cf98482f6effc7bf2964dfcd44ae9c2dc91c16e059185324f806",
      .file = "1ST_READ.BIN", .product_number = "MK-5106450", .version = "V1.700",
@@ -46,10 +53,19 @@ constexpr std::array<KnownBuild, 1> kKnownBuilds{{
      .interrupt_entry = 0x8C0040D4u, .dynamic_fp_entries = kRetailDynamicFp,
      .function_ranges = kRetailRanges, .callback_tables = kRetailCallbacks,
      .branch_tables = kRetailBranches, .jump_returns = kRetailJumpReturns,
-     .sound_driver_offset = 0x1AD9C4u, .sound_driver_size = 0xF7C8u},
+     .sound_driver_offset = 0x1AD9C4u, .sound_driver_size = 0xF7C8u, .sound_dispatch_tables = kRetailSoundDispatch,
+     .startup_copy = {.source = 0x8C010100u, .destination = 0x8C004000u, .end = 0x8C006060u}},
 }};
 
 std::unexpected<std::string> fail(std::string message) { return std::unexpected(std::move(message)); }
+
+// For messages: "0x8C010000" (Toy Commander--QilinRecomp's).
+std::string hex32(uint32_t v) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string s = "0x";
+    for (int shift = 28; shift >= 0; shift -= 4) s += kHex[(v >> shift) & 15];
+    return s;
+}
 
 // A fixed-width field: printable ASCII only, trailing spaces removed.
 std::expected<std::string, std::string> field(std::span<const uint8_t> data, size_t offset, size_t size,
@@ -141,31 +157,34 @@ std::expected<BootFile, std::string> BootFile::parse(std::span<const uint8_t> fi
         return fail("not a boot file: it doesn't fit in the Dreamcast's RAM above 0x8C010000");
     BootFile boot;
     boot.sha256 = sha256_hex(file);
-    if (boot.sha256 == kKnownBuilds.front().sha256) {
-        // Startup copies this section before transferring control to it. Keep its original
-        // and relocated addresses in the analysis image so PC-relative references lift correctly.
-        constexpr uint32_t source = 0x8C010100u, destination = 0x8C004000u, end = 0x8C006060u;
-        boot.base_ = destination;
-        boot.relocated_end_ = end;
-        boot.image_.resize(kBootFileAddress - destination);
-        std::ranges::copy(file.subspan(source - kBootFileAddress, end - destination), boot.image_.begin());
+    if (const KnownBuild* build = known_build(boot.sha256); build && build->startup_copy.end) {
+        // Start-up copies this section before transferring control to it (KnownBuild::startup_copy).
+        const StartupCopy& copy = build->startup_copy;
+        if (copy.destination < kRamBase || copy.destination >= copy.end || copy.end > kBootFileAddress ||
+            copy.source < kBootFileAddress || copy.source - kBootFileAddress > file.size() ||
+            copy.end - copy.destination > file.size() - (copy.source - kBootFileAddress))
+            return fail("KnownBuild::startup_copy isn't a section of the boot file copied below it");
+        boot.base_ = copy.destination;
+        boot.relocated_end_ = copy.end;
+        boot.image_.resize(kBootFileAddress - copy.destination);
+        std::ranges::copy(file.subspan(copy.source - kBootFileAddress, copy.end - copy.destination), boot.image_.begin());
     }
     boot.image_.insert(boot.image_.end(), file.begin(), file.end());
     return boot;
 }
 
 uint8_t BootFile::u8(uint32_t a) const {
-    if (!mapped(a)) throw BootFileError("read outside the boot file");
+    if (!mapped(a)) throw BootFileError("read outside the boot file at " + hex32(a));
     return image_[a - base()];
 }
 
 uint16_t BootFile::u16(uint32_t a) const {
-    if (!mapped(a, 2)) throw BootFileError("read outside the boot file");
+    if (!mapped(a, 2)) throw BootFileError("read outside the boot file at " + hex32(a));
     return read_le16(image_.data() + (a - base()));
 }
 
 uint32_t BootFile::u32(uint32_t a) const {
-    if (!mapped(a, 4)) throw BootFileError("read outside the boot file");
+    if (!mapped(a, 4)) throw BootFileError("read outside the boot file at " + hex32(a));
     return read_le32(image_.data() + (a - base()));
 }
 

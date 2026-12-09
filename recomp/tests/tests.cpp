@@ -3,8 +3,10 @@
 // parsing, function discovery on synthetic programs, and the GD-ROM reader on a synthetic disc image written to a
 // temporary folder. No game files required (runs in CI).
 #include <algorithm>
+#include <ranges>
 #include <bit>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <cstdlib>
 #include <ctime>
@@ -16,6 +18,7 @@
 #include <print>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -237,8 +240,8 @@ void test_boot_file() {
         bool threw = false;
         try {
             (void)boot->u32(0x8C010008u);
-        } catch (const BootFileError&) {
-            threw = true;
+        } catch (const BootFileError& e) {
+            threw = std::string_view(e.what()).ends_with(" at 0x8C010008");  // the message names the address
         }
         CHECK(threw);
         CHECK(known_build(boot->sha256) == nullptr);
@@ -666,6 +669,36 @@ void test_cfg() {
     CHECK(writes(0x412A) == 0);                      // lds r1,pr
     CHECK(writes(0xF129) == 1u << 2);                // fmov @r2+,fr1
     CHECK(writes(0xFFFF) == 0);
+
+    // ldc rN,sr may switch register banks: r0-r7's constants are gone after it, so a jsr through r1
+    // is an indirect call, not one to the literal loaded before.
+    // mov.l L,r1 ; ldc r2,sr ; jsr @r1 ; nop ; rts ; nop ; L: (P0) 0x8c010010 ; (10) rts ; nop
+    {
+        const BootFile bank = program({0xD102, 0x420E, 0x410B, 0x0009, 0x000B, 0x0009, 0x0010, 0x0C01, 0x000B, 0x0009});
+        Cfg bc(bank);
+        bc.run();
+        const Function& f = bc.functions().at(B);
+        CHECK(f.calls.empty() && f.icalls == std::vector<uint32_t>{B + 4});
+    }
+    // A delay slot also branched to, after the mode changed: fmov there is a 64-bit move as the
+    // bra's slot and a 32-bit one as the target. Unproven, so lifted with the mode read at run time.
+    // fschg ; bra 0x0a ; fmov fr0,fr1 (slot) ; rts ; nop ; (0a) fschg ; bra 0x04 ; nop
+    {
+        const BootFile modes = program({0xF3FD, 0xA002, 0xF10C, 0x000B, 0x0009, 0xF3FD, 0xAFFA, 0x0009});
+        Cfg mc(modes);
+        mc.run();
+        const Function& f = mc.functions().at(B);
+        CHECK(std::ranges::contains(f.slot_targets, B + 4) && std::ranges::contains(f.fp_unknown, B + 4) && is_dynamic(f));
+    }
+    // One pool word read by mov.l and by mov.w: claimed as the longword, whichever comes first.
+    // mov.l L,r2 ; mov.w L,r1 ; rts ; nop ; L: .long
+    {
+        const BootFile both = program({0xD201, 0x9101, 0x000B, 0x0009, 0x1234, 0x5678});
+        Cfg lc(both);
+        lc.run();
+        const Function& f = lc.functions().at(B);
+        CHECK(f.literals.size() == 1 && f.literals.contains(B + 8) && f.literals.at(B + 8) == 4);
+    }
 }
 
 // ---------------------------------------------------------------- lifter and runtime helpers
@@ -750,6 +783,16 @@ void test_lifter() {
             CHECK(idle.ok && idle.code.contains("L_8c010002:\n    QILIN_TICK(0x8c010002u);\n    QILIN_IDLE("));
             CHECK(!Lifter(wcfg, 0, not_head).lift(wcfg.functions().at(B)).ok);
         }
+    }
+    // A loop's head before the first instruction naming r15 still polls with r15's local: the code
+    // after it moves r15 and branches back, so the context's r15 would be stale there.
+    // mov #0,r1 ; (02) mov.l @r4,r0 ; add #-4,r15 ; tst r0,r0 ; bt 0x02 ; rts ; nop
+    {
+        const BootFile loop = program({0xE100, 0x6042, 0x7FFC, 0x2008, 0x89FB, 0x000B, 0x0009});
+        Cfg lcfg(loop);
+        lcfg.run();
+        const LiftResult r = Lifter(lcfg).lift(lcfg.functions().at(B));
+        CHECK(r.ok && r.code.contains("L_8c010002:\n    QILIN_TICK(0x8c010002u);\n    QILIN_POLL_IRQ(r15);\n"));
     }
     // The compiler's switch becomes a switch on the target, and a tail call a call and return.
     {
@@ -1002,6 +1045,9 @@ void test_floating_point() {
     CHECK(fadd(0x7F800000u, 0xFF800000u) == kDefaultNan);
     CHECK(fadd(0x7FC12345u, bits(1.0f)) == kDefaultNan);
     CHECK(fsqrt(bits(-1.0f)) == kDefaultNan);
+    CHECK(fsqrt(0x00000001u) == 0u && fsqrt(0x80000001u) == 0x80000000u);
+    CHECK(dsqrt(0x0000000000000001ull) == 0ull && dsqrt(0x8000000000000001ull) == 0x8000000000000000ull);
+    CHECK(fsrra(0x00000001u) == 0x7F800000u && fsrra(0x80000001u) == 0xFF800000u);
     CHECK(fdiv(bits(1.0f), 0) == 0x7F800000u);
     CHECK(dadd(0x7FF0000000000000ull, 0xFFF0000000000000ull) == kDefaultNan64);
     CHECK(fcmp_gt(0x7FC00000u, bits(1.0f)) == 0);
@@ -1037,6 +1083,24 @@ void test_floating_point() {
         for (int i = 0; i < 24; ++i) sum += frame_step(4, bits(1000.0f / 144.0f));  // 24 pictures: 5 of the game's
         CHECK(sum == 165u);
     }
+    // Render at a nominal 60 Hz but advance the race in uneven slices.
+    reset_frame_steps();
+    g_frame_share = 0.5;
+    const uint32_t lap_ms = bits(1000.0f / 60.0f);
+    g_frame_elapsed_share = 0.25;
+    CHECK(frame_step(1, lap_ms) == 8);
+    g_frame_elapsed_share = 0.0;
+    CHECK(frame_step(1, lap_ms) == 0);
+    g_frame_elapsed_share = 0.75;
+    CHECK(frame_step(1, lap_ms) == 25);
+    g_frame_elapsed_share = 1.0;
+    CHECK(frame_step(1, lap_ms) == 33);
+    g_frame_elapsed_share = 0.02;
+    CHECK(frame_step(1, lap_ms) == 0);
+    reset_frame_steps();
+    g_frame_elapsed_share = 0.02;
+    CHECK(frame_step(1, lap_ms) == 0);  // a new race does not inherit an old fraction
+    reset_frame_steps();
     g_frame_share = 1.0;
     CHECK(fcnvsd(bits(0.5f)) == std::bit_cast<uint64_t>(0.5));
     CHECK(float_d(0x80000000u) == std::bit_cast<uint64_t>(-2147483648.0));
@@ -1118,6 +1182,17 @@ void test_lifter_floating_point() {
     const LiftResult single = lift({0xF210, 0xF225, 0x000B, 0x0009});  // fadd fr1,fr2 ; fcmp/gt fr2,fr2 ; rts ; nop
     CHECK(single.ok && single.code.contains("c.fr[0][2] = rt::fadd(c.fr[0][2], c.fr[0][1]);"));
     CHECK(single.code.contains("t = rt::fcmp_gt(c.fr[0][2], c.fr[0][2]);"));
+    // A register compared with itself is written as its known result (Clang refuses r1 == r1 under -Werror).
+    const LiftResult same = lift({0x3110, 0x3227, 0x3212, 0x000B, 0x0009});  // cmp/eq r1,r1 ; cmp/gt r2,r2 ; cmp/hs r1,r2 ; rts ; nop
+    CHECK(same.ok && same.code.contains("t = 1u; /* cmp/eq of a register with itself */") &&
+          same.code.contains("t = 0u; /* cmp/gt of a register with itself */") && !same.code.contains("cmp/hs of a register"));
+    // ... also in a delay slot, written inline before the return: no line comment may cut it off.
+    const LiftResult slot = lift({0x000B, 0x3110});  // rts ; cmp/eq r1,r1
+    CHECK(slot.ok && slot.code.contains("t = 1u; /* cmp/eq of a register with itself */") &&
+          std::ranges::all_of(std::views::split(slot.code, '\n'), [](auto line) {
+              const std::string_view l(line.begin(), line.end());
+              return !l.contains("of a register with itself") || !l.contains("//");
+          }));
     // The compiler's change to double precision and back.
     const LiftResult dbl = lift({0x006A, 0xD105, 0x201B, 0x406A, 0xF420, 0x006A, 0xD103, 0x2019, 0x406A, 0xF210,
                                  0x000B, 0x0009, 0x0000, 0x0008, 0xFFFF, 0xFFF7});
@@ -1267,6 +1342,63 @@ void write_file(const std::filesystem::path& p, std::string_view text) {
     write_file(p, std::span(reinterpret_cast<const uint8_t*>(text.data()), text.size()));
 }
 
+// A small uncompressed v5 GD-ROM CHD. Each physical hunk carries four
+// CD frames (sector plus subcode) and the map points at its whole-file index.
+void write_synthetic_chd(const std::filesystem::path& path, const SyntheticDisc& disc, bool corrupt) {
+    constexpr uint32_t unit = 2448, frames_per_hunk = 4, hunk = unit * frames_per_hunk;
+    constexpr size_t header_bytes = 124, metadata_start = 512;
+    const uint32_t frames[] = {4, 6, SyntheticDisc::kTrack3Sectors, SyntheticDisc::kTrack4Sectors, SyntheticDisc::kTrack5Sectors};
+    const uint32_t sizes[] = {2352, 2352, 2352, 2352, 2048};
+    const char* types[] = {"MODE1_RAW", "AUDIO", "MODE1_RAW", "AUDIO", "MODE1"};
+    std::array<std::vector<uint8_t>, 5> tracks{
+        raw_track(nullptr, 0, frames[0]),
+        std::vector<uint8_t>(size_t{frames[1]} * sizes[1], 0x11),
+        raw_track(disc.at(45000), 45000, frames[2]),
+        std::vector<uint8_t>(size_t{frames[3]} * sizes[3], 0x22),
+        std::vector<uint8_t>(disc.at(45050), disc.at(45050) + size_t{frames[4]} * sizes[4]),
+    };
+    if (corrupt) tracks[2][5 * sizes[2] + 15] = 2;
+    const auto padded = [](uint32_t count) { return (count + frames_per_hunk - 1) / frames_per_hunk * frames_per_hunk; };
+    uint32_t total_frames = 0;
+    for (const uint32_t count : frames) total_frames += padded(count);
+    const uint32_t hunks = total_frames / frames_per_hunk;
+    std::vector<uint8_t> image(size_t{hunks + 1} * hunk);
+    const auto big_endian = [&](size_t at, uint64_t value, unsigned bytes) {
+        for (unsigned i = 0; i < bytes; ++i) {
+            image[at + bytes - 1 - i] = uint8_t(value);
+            value >>= 8;
+        }
+    };
+    std::memcpy(image.data(), "MComprHD", 8);
+    big_endian(8, header_bytes, 4);
+    big_endian(12, 5, 4);
+    big_endian(32, uint64_t{total_frames} * unit, 8);
+    big_endian(40, header_bytes, 8);
+    big_endian(48, metadata_start, 8);
+    big_endian(56, hunk, 4);
+    big_endian(60, unit, 4);
+    for (uint32_t i = 0; i < hunks; ++i) big_endian(header_bytes + i * 4, i + 1, 4);
+
+    size_t metadata = metadata_start;
+    uint32_t logical = 0;
+    for (size_t i = 0; i < tracks.size(); ++i) {
+        const uint32_t count = frames[i];
+        // PAD is a gap counted in FRAMES (none here); the four-frame alignment is implicit.
+        const auto label = std::format("TRACK:{} TYPE:{} SUBTYPE:NONE FRAMES:{} PAD:0 PREGAP:0 PGTYPE:NONE PGSUB:NONE POSTGAP:0",
+                                       i + 1, types[i], count);
+        const size_t next = metadata + 16 + label.size() + 1;
+        std::memcpy(image.data() + metadata, "CHGD", 4);
+        big_endian(metadata + 4, label.size() + 1, 4);
+        big_endian(metadata + 8, i + 1 == tracks.size() ? 0 : next, 8);
+        std::memcpy(image.data() + metadata + 16, label.c_str(), label.size() + 1);
+        metadata = next;
+        for (uint32_t k = 0; k < count; ++k)
+            std::memcpy(image.data() + hunk + size_t{logical + k} * unit, tracks[i].data() + size_t{k} * sizes[i], sizes[i]);
+        logical += padded(count);
+    }
+    write_file(path, image);
+}
+
 constexpr std::string_view kCue =
     "REM SINGLE-DENSITY AREA\r\n"
     "FILE \"disc (Track 1).bin\" BINARY\r\n  TRACK 01 MODE1/2352\r\n    INDEX 01 00:00:00\r\n"
@@ -1275,30 +1407,6 @@ constexpr std::string_view kCue =
     "FILE \"disc (Track 3).bin\" BINARY\r\n  TRACK 03 MODE1/2352\r\n    INDEX 01 00:00:00\r\n"
     "FILE \"disc (Track 4).bin\" BINARY\r\n  TRACK 04 AUDIO\r\n    INDEX 00 00:00:00\r\n    INDEX 01 00:02:00\r\n"
     "FILE \"disc (Track 5).bin\" BINARY\r\n  TRACK 05 MODE1/2352\r\n    INDEX 00 00:00:00\r\n    INDEX 01 00:03:00\r\n";
-
-void check_disc_contents(const GdRom& disc, const SyntheticDisc& s) {
-    const auto ip_bin = disc.system_area();
-    CHECK(ip_bin.has_value());
-    if (ip_bin) {
-        CHECK(ip_bin->size() == kIpBinSize);
-        const auto ip = IpBin::parse(*ip_bin);
-        CHECK(ip && ip->boot_file == "1ST_READ.BIN");
-    }
-    const auto files = disc.files();
-    CHECK(files.has_value());
-    if (!files) {
-        std::println(stderr, "  {}", files.error());
-        return;
-    }
-    CHECK(files->size() == 3);
-    if (files->size() != 3) return;
-    CHECK((*files)[0].path == "1ST_READ.BIN" && (*files)[0].sector == SyntheticDisc::kBoot);
-    CHECK((*files)[1].path == "DATA/DEEP.DAT" && (*files)[1].size == 2048);
-    CHECK((*files)[2].path == "README" && (*files)[2].size == 5);
-    CHECK(disc.read_file((*files)[0]) == s.boot);
-    CHECK(disc.read_file((*files)[1]) == s.deep);
-    CHECK(disc.read_file((*files)[2]) == s.readme);
-}
 
 // Minimal uncompressed CHDv5 with CHGD metadata. Its first two tracks
 // require alignment, and track 2 has a gap counted in its FRAMES field.
@@ -1348,6 +1456,30 @@ void write_gd_chd(const std::filesystem::path& path, const SyntheticDisc& disc) 
     write_file(path, image);
 }
 
+void check_disc_contents(const GdRom& disc, const SyntheticDisc& s) {
+    const auto ip_bin = disc.system_area();
+    CHECK(ip_bin.has_value());
+    if (ip_bin) {
+        CHECK(ip_bin->size() == kIpBinSize);
+        const auto ip = IpBin::parse(*ip_bin);
+        CHECK(ip && ip->boot_file == "1ST_READ.BIN");
+    }
+    const auto files = disc.files();
+    CHECK(files.has_value());
+    if (!files) {
+        std::println(stderr, "  {}", files.error());
+        return;
+    }
+    CHECK(files->size() == 3);
+    if (files->size() != 3) return;
+    CHECK((*files)[0].path == "1ST_READ.BIN" && (*files)[0].sector == SyntheticDisc::kBoot);
+    CHECK((*files)[1].path == "DATA/DEEP.DAT" && (*files)[1].size == 2048);
+    CHECK((*files)[2].path == "README" && (*files)[2].size == 5);
+    CHECK(disc.read_file((*files)[0]) == s.boot);
+    CHECK(disc.read_file((*files)[1]) == s.deep);
+    CHECK(disc.read_file((*files)[2]) == s.readme);
+}
+
 void test_gdrom() {
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / "qilin_wheeler_tests";
@@ -1382,8 +1514,73 @@ void test_gdrom() {
             CHECK(!disc->read(45070, 1, one));   // past the end
             CHECK(!disc->read(44999, 1, one));   // between the areas
             std::vector<uint8_t> across(size_t(2) * 2048);
+            std::fill(across.begin(), across.end(), uint8_t{0xAB});
             CHECK(!disc->read(45039, 2, across));  // runs into the audio track
+            CHECK(std::ranges::all_of(across, [](uint8_t byte) { return byte == 0xAB; }));
             CHECK(disc->read(45038, 2, across).has_value());
+        }
+    }
+
+    // ---- CHD hunk boundaries, mixed raw and cooked tracks, and revisits ----
+    write_synthetic_chd(dir / "disc.chd", s, false);
+    {
+        const auto disc = GdRom::open(dir / "disc.chd");
+        CHECK(disc.has_value());
+        if (disc) {
+            check_disc_contents(*disc, s);
+            std::array<uint8_t, 12 * 2048> span{};
+            CHECK(disc->read(45002, 12, span).has_value());
+            CHECK(std::memcmp(span.data(), s.at(45002), span.size()) == 0);
+            std::array<uint8_t, 2048> one{};
+            for (uint32_t sector : {45001u, 45009u, 45053u, 45013u, 45001u, 45053u}) {
+                CHECK(disc->read(sector, 1, one).has_value());
+                CHECK(std::memcmp(one.data(), s.at(sector), one.size()) == 0);
+            }
+            span.fill(0xA5);
+            CHECK(!disc->read(45039, 12, span));
+            CHECK(std::ranges::all_of(span, [](uint8_t byte) { return byte == 0xA5; }));
+
+            auto drive = wheeler::Drive::of_image(*disc);
+            const auto await_batch = [&](uint32_t sector, uint32_t count, uint8_t* out) {
+                const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                do {
+                    if (drive->read_prefetched(sector, count, out)) return true;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                } while (std::chrono::steady_clock::now() < end);
+                return false;
+            };
+            drive->prefetch(45004, 16);
+            CHECK(await_batch(45015, 3, span.data()));
+            CHECK(std::memcmp(span.data(), s.at(45015), 3 * 2048) == 0);
+            // A stream requesting smaller pieces keeps the tail of the
+            // window even when the next read-ahead hint overlaps it.
+            drive->prefetch(45018, 16);
+            CHECK(drive->read_prefetched(45018, 2, span.data()));
+            CHECK(std::memcmp(span.data(), s.at(45018), 2 * 2048) == 0);
+            drive->discard_prefetch();
+            drive->prefetch(45000, 16);
+            drive->discard_prefetch();
+            drive->prefetch(45054, 4);
+            CHECK(await_batch(45055, 1, one.data()));
+            CHECK(std::memcmp(one.data(), s.at(45055), one.size()) == 0);
+            span.fill(0x6C);
+            CHECK(!drive->read_prefetched(45000, 1, span.data()));
+            CHECK(std::ranges::all_of(span, [](uint8_t b) { return b == 0x6C; }));
+        }
+    }
+    write_synthetic_chd(dir / "damaged.chd", s, true);
+    {
+        const auto disc = GdRom::open(dir / "damaged.chd");
+        CHECK(disc.has_value());
+        if (disc) {
+            std::array<uint8_t, 4 * 2048> span{};
+            const auto result = disc->read(45003, 4, span);
+            CHECK(!result && result.error().contains("45005") && result.error().contains("invalid Mode 1"));
+            auto drive = wheeler::Drive::of_image(*disc);
+            drive->prefetch(45003, 4);  // includes a bad sector beyond the current DMA
+            CHECK(drive->read_many(45003, 1, span.data()));
+            CHECK(std::memcmp(span.data(), s.at(45003), 2048) == 0);
+            CHECK(!drive->read_many(45005, 1, span.data()) && drive->error().contains("45005"));
         }
     }
 
@@ -1406,10 +1603,32 @@ void test_gdrom() {
         else std::println(stderr, "  {}", disc.error());
     }
 
-    // ---- the same layout in a CHD ----
-    write_gd_chd(dir / "disc.chd", s);
+    // ---- a raw data track past 99 minutes: the header's minute goes on in hex (0xA2 is 102) ----
+    write_file(dir / "far (Track 6).bin", raw_track(nullptr, 460000, 4));
+    write_file(dir / "far.gdi", "6\n"
+                                "1 0 4 2352 \"disc (Track 1).bin\" 0\n"
+                                "2 4 0 2352 \"disc (Track 2).bin\" 0\n"
+                                "3 45000 4 2048 track03.iso 0\n"
+                                "4 45040 0 2352 \"disc (Track 4).bin\" 0\n"
+                                "5 45050 4 2048 track05.iso 0\n"
+                                "6 460000 4 2352 \"far (Track 6).bin\" 0\n");
     {
-        const auto disc = GdRom::open(dir / "disc.chd");
+        const auto disc = GdRom::open(dir / "far.gdi");
+        CHECK(disc.has_value());
+        if (disc) {
+            std::array<uint8_t, 2 * 2048> two{};
+            const auto read = disc->read(460002, 2, two);
+            CHECK(read.has_value());
+            if (!read) std::println(stderr, "  {}", read.error());
+        } else {
+            std::println(stderr, "  {}", disc.error());
+        }
+    }
+
+    // ---- the same layout in a CHD ----
+    write_gd_chd(dir / "gapped.chd", s);
+    {
+        const auto disc = GdRom::open(dir / "gapped.chd");
         CHECK(disc.has_value());
         if (disc && disc->tracks.size() == 5) {
             CHECK(disc->tracks[1].start == 5 && disc->tracks[1].end() == 11 && disc->tracks[1].chd_frame == 8);
@@ -1420,6 +1639,7 @@ void test_gdrom() {
         } else if (!disc) std::println(stderr, "  {}", disc.error());
         else CHECK(disc->tracks.size() == 5);
     }
+
 
     // ---- images that must be refused ----
     const auto refused = [&](std::string_view name, std::string_view text) {
@@ -1483,6 +1703,68 @@ void test_gdrom() {
         const auto disc = GdRom::open(dir / "disc.cue");
         CHECK(disc.has_value());
         if (disc) CHECK(!disc->files().has_value());
+    }
+    // Names Windows would change (a trailing space or dot) or open as a device (NUL, COM1.BIN).
+    for (const char* name : {"X.DAT ;1", "DIR.", "NUL;1", "com1.bin;1", " X.DAT;1"}) {
+        SyntheticDisc odd;
+        uint8_t* sub = odd.at(SyntheticDisc::kSub);
+        std::memset(sub, 0, 2048);
+        const bool directory = std::string_view(name) == "DIR.";
+        SyntheticDisc::record(sub, name, directory ? SyntheticDisc::kSub : SyntheticDisc::kDeep, 2048, directory);
+        write_file(dir / "disc (Track 3).bin", raw_track(odd.at(45000), 45000, SyntheticDisc::kTrack3Sectors));
+        const auto disc = GdRom::open(dir / "disc.cue");
+        CHECK(disc.has_value());
+        if (disc) CHECK(!disc->files().has_value());
+    }
+    // A directory whose record points back at itself: refused at once, not walked ~55^7 times.
+    {
+        SyntheticDisc loop;
+        uint8_t* sub = loop.at(SyntheticDisc::kSub);
+        std::memset(sub, 0, 2048);
+        size_t pos = SyntheticDisc::record(sub, std::string_view("\0", 1), SyntheticDisc::kSub, 2048, true);
+        pos += SyntheticDisc::record(sub + pos, std::string_view("\1", 1), SyntheticDisc::kRoot, 2048, true);
+        SyntheticDisc::record(sub + pos, "AGAIN", SyntheticDisc::kSub, 2048, true);
+        write_file(dir / "disc (Track 3).bin", raw_track(loop.at(45000), 45000, SyntheticDisc::kTrack3Sectors));
+        const auto disc = GdRom::open(dir / "disc.cue");
+        CHECK(disc.has_value());
+        if (disc) {
+            const auto files = disc->files();
+            CHECK(!files.has_value() && files.error().find("loop") != std::string::npos);
+        }
+    }
+    // A file with an extended attribute record: its data would start after it, so it is refused.
+    {
+        SyntheticDisc xar;
+        uint8_t* sub = xar.at(SyntheticDisc::kSub);
+        size_t pos = SyntheticDisc::record(sub, std::string_view("\0", 1), SyntheticDisc::kSub, 2048, true);
+        pos += SyntheticDisc::record(sub + pos, std::string_view("\1", 1), SyntheticDisc::kRoot, 2048, true);
+        sub[pos + 1] = 1;  // DEEP.DAT's record: one block of extended attributes
+        write_file(dir / "disc (Track 3).bin", raw_track(xar.at(45000), 45000, SyntheticDisc::kTrack3Sectors));
+        const auto disc = GdRom::open(dir / "disc.cue");
+        CHECK(disc.has_value());
+        if (disc) {
+            const auto files = disc->files();
+            CHECK(!files.has_value() && files.error().contains("DATA/DEEP.DAT has an extended attribute record"));
+        }
+    }
+    // The ordinary disc still reads (the cases above left a crafted track 3 behind).
+    {
+        SyntheticDisc plain;
+        write_file(dir / "disc (Track 3).bin", raw_track(plain.at(45000), 45000, SyntheticDisc::kTrack3Sectors));
+        const auto disc = GdRom::open(dir / "disc.cue");
+        CHECK(disc.has_value() && disc->files().has_value());
+    }
+    // A track's file gone after the image was opened: the read names it.
+    {
+        const auto disc = GdRom::open(dir / "disc.cue");
+        std::error_code ec;
+        fs::remove(dir / "disc (Track 3).bin", ec);
+        CHECK(disc.has_value() && !ec);
+        if (disc) {
+            std::vector<uint8_t> one(2048);
+            const auto gone = disc->read(45010, 1, one);
+            CHECK(!gone && gone.error().starts_with("cannot open ") && gone.error().ends_with("disc (Track 3).bin"));
+        }
     }
     fs::remove_all(dir);
 }
@@ -1774,6 +2056,9 @@ void test_arm_decoder() {
     CHECK(in.op == Op::umull && in.armv4);
     // A compare without S isn't one: undefined.
     CHECK(decode(0x03020100u).op == Op::undefined);
+    // ldrb pc, [r0]: a load into the pc, as the lifter emits it (the flow ends there).
+    in = decode(0xE5D0F000u);
+    CHECK(in.op == Op::ldrb && in.rd == 15 && in.writes_pc());
 }
 
 // The sound driver's jumps into straight-line code (`add rP, pc, #0; add pc, rP, rI`): with the
@@ -1829,6 +2114,46 @@ void test_arm_lifter_jumps() {
         CHECK(fns.at(0x68).insns.contains(0x74));
         CHECK(lifter.emit(fns.at(0x68)).contains("arm_000078(c); rt::returned_to(c, 0x00000074u, 0x00000070u);"));
     }
+    // A word read past the driver's end is an error naming it, never a read beyond the bytes.
+    bool threw = false;
+    try {
+        (void)image.u32(static_cast<uint32_t>(image.bytes.size()));
+    } catch (const std::out_of_range&) {
+        threw = true;
+    }
+    CHECK(threw);
+    // A known-build dispatch table running past the driver is refused (its entries would be lost).
+    threw = false;
+    try {
+        constexpr qilin::arm::DispatchTable past[] = {{0x78, 2, false}};
+        qilin::arm::ArmLifter(image).run(past);
+    } catch (const std::runtime_error& e) {
+        threw = std::string_view(e.what()).contains("past the driver's end");
+    }
+    CHECK(threw);
+    // `add r3, pc, #0x400` points past the driver: no jump into code there (and no read past it).
+    {
+        qilin::arm::Image far;
+        const uint32_t far_words[] = {0xEA000006u, 0xE1A0F00Eu, 0xE1A0F00Eu, 0xE1A0F00Eu, 0xE1A0F00Eu, 0xE1A0F00Eu,
+                                 0xE1A0F00Eu, 0xE1A0F00Eu, 0xE28F3B01u /* 20 add r3, pc, #0x400 */,
+                                 0xE083F001u /* 24 add pc, r3, r1 */, 0xE1A0F00Eu};
+        for (const uint32_t w : far_words)
+            for (int b = 0; b < 4; ++b) far.bytes.push_back(static_cast<uint8_t>(w >> (8 * b)));
+        qilin::arm::ArmLifter far_lifter(far);
+        far_lifter.run();
+        CHECK(far_lifter.functions().contains(0x00) && far_lifter.functions().at(0x00).tables.empty());
+    }
+    // ldmia r0,{} (no registers): unpredictable, so the lifted code stops there rather than reading.
+    {
+        qilin::arm::Image empty;
+        for (const uint32_t w : {0xE8900000u, 0xE1A0F00Eu})
+            for (int k = 0; k < 4; ++k) empty.bytes.push_back(static_cast<uint8_t>(w >> (8 * k)));
+        qilin::arm::ArmLifter empty_lifter(empty);
+        empty_lifter.run();
+        CHECK(empty_lifter.functions().contains(0x00));
+        if (empty_lifter.functions().contains(0x00))
+            CHECK(empty_lifter.emit(empty_lifter.functions().at(0x00)).contains("rt::stop(rt::Stop::Undefined, 0x00000000u, 0xe8900000u);  // an empty register list"));
+    }
 }
 
 // The font served in place of the boot ROM's: the scaling, and the layout the game's library reads.
@@ -1882,6 +2207,9 @@ void test_folder_drive() {
     const std::string good_layout = R"({"files": [{"path":"A.BIN","sector":50000,"size":5},
         {"path":"SUB/B.TXT","sector":50010,"size":3000}]})";
     const std::vector<std::string> bad_layouts = {
+        R"({"files":[],"other":{"path":"A.BIN","sector":50000,"size":5}})",
+        R"({"files":[{"path":"A.BIN","sector":50000.5,"size":5}]})",
+        good_layout + " trailing text",
         R"({"files":[{"path":"A.BIN","sector":"oops","size":5}]})",
         R"({"files":[{"path":"A.BIN","sector":4295017296,"size":5}]})",
         R"({"files":[{"path":"A.BIN","sector":-1,"size":5}]})",
@@ -1896,13 +2224,21 @@ void test_folder_drive() {
         CHECK(wheeler::Drive::of_folder(dir, why) == nullptr);
         CHECK(!why.empty());
     }
-    write(dir / "disc.json", good_layout);
+    write(dir / "disc.json", "\xEF\xBB\xBF" + good_layout);
+    write(dir / "IP.BIN", std::string(32769, 'I'));
+    CHECK(wheeler::Drive::of_folder(dir, why) == nullptr && why.find("32 KB") != std::string::npos);
+    write(dir / "IP.BIN", std::string(32768, 'I'));
     auto drive = wheeler::Drive::of_folder(dir, why);
     CHECK(drive != nullptr);
     if (!drive) return;
     uint8_t s[2048];
     CHECK(drive->read(45000, s) && s[0] == 'I');
     CHECK(drive->read(45016, s) && s[0] == 1 && std::memcmp(s + 1, "CD001", 5) == 0);
+    std::array<uint8_t, 4096> batch{};
+    CHECK(drive->read_many(45016, 2, batch.data()));
+    CHECK(std::equal(batch.begin(), batch.begin() + 2048, s));
+    std::array<uint8_t, 2048> terminator{};
+    CHECK(drive->read(45017, terminator.data()) && std::equal(batch.begin() + 2048, batch.end(), terminator.begin()));
     const auto le = [](const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; };
     const uint32_t root = le(s + 156 + 2);
     // The root: ".", "..", A.BIN;1, SUB.
@@ -1923,8 +2259,22 @@ void test_folder_drive() {
     list(names["SUB"].first);
     CHECK(names.contains("B.TXT;1") && names["B.TXT;1"].second == 3000 && names["B.TXT;1"].first == 50010);
     CHECK(drive->read(names["B.TXT;1"].first + 1, s) && s[951] == 'b' && s[952] == 0);
+    std::vector<uint8_t> mixed(12 * 2048, 0xA5), expected(mixed.size());
+    std::memcpy(expected.data(), "hello", 5);
+    std::fill_n(expected.begin() + 10 * 2048, 3000, uint8_t{'b'});
+    CHECK(drive->read_many(50000, 12, mixed.data()) && mixed == expected);
+    CHECK(!drive->read_many(50011, 2, mixed.data()) && mixed == expected);
     CHECK(!drive->read(44999, s));
     drive.reset();
+    const auto unicode_name = fs::path(u8"édit{a}.bin");
+    write(dir / "sub" / unicode_name, "extra");
+    write(dir / "disc.json", R"({"files": [{"path":"A.BIN","sector":50000,"size":5},
+        {"path":"SUB/B.TXT","sector":50010,"size":3000},{"path":"sub/\u00e9dit{a}.bin","sector":50012,"size":5}]})");
+    drive = wheeler::Drive::of_folder(dir, why);
+    CHECK(drive && drive->read(50012, s) && std::memcmp(s, "extra", 5) == 0);
+    drive.reset();
+    fs::remove(dir / "sub" / unicode_name);
+    write(dir / "disc.json", good_layout);
     for (unsigned i = 0; i < 200; ++i) fs::create_directories(dir / ("directory_" + std::to_string(i)));
     drive = wheeler::Drive::of_folder(dir, why);
     CHECK(drive != nullptr);
@@ -2094,6 +2444,30 @@ void test_tlb_arrays() {
     rt::unmap_all();
 }
 
+// A store queue sent by pref: to the address QACR0/1 give, through a device that takes words; a
+// device's own stop there names the pref's instruction (release builds note no instruction).
+void test_store_queue() {
+    namespace rt = qilin::rt;
+    static uint32_t words[8];
+    rt::unmap_all();
+    rt::map({0x10000000u, 0x10800000u, "test FIFO", nullptr, [](uint32_t a, uint32_t v, unsigned) {
+                 if (a == 0x1000001Cu) throw rt::Stop{rt::Stop::Unsupported, 0, v};
+                 words[(a >> 2) & 7] = v;
+             }});
+    rt::bus_write(0xFF000038u, 0x10u, 4);  // QACR0: area 4
+    CHECK(rt::store_queue_target(0xE0001040u) == 0x10001040u && rt::store_queue_target(0xE0001060u) == 0x00001060u);
+    for (uint32_t k = 0; k < 8; ++k) rt::bus_write(0xE0000000u + 4 * k, k + 1, 4);
+    bool named = false;
+    try {
+        rt::bus_flush_store_queue(0xE0000000u, 0x8C012344u);
+    } catch (const rt::Stop& s) {
+        named = s.pc == 0x8C012344u && s.value == 8;
+    }
+    CHECK(named && words[0] == 1 && words[6] == 7);
+    rt::bus_write(0xFF000038u, 0, 4);
+    rt::unmap_all();
+}
+
 void test_interrupt_unblock() {
     namespace rt = qilin::rt;
     rt::Context c{};
@@ -2107,6 +2481,7 @@ void test_interrupt_unblock() {
 }
 
 int main() {
+    test_store_queue();
     test_tlb_arrays();
     test_interrupt_unblock();
     test_rtc();

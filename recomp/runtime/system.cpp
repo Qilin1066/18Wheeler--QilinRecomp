@@ -118,6 +118,7 @@ bool return_address(uint32_t v) {
     if (v & 1u || g_function_count == 0 || v < g_functions[0].addr + 4 || v > g_functions[g_function_count - 1].addr + 0x1000u)
         return false;
     if (function_containing(v - 4) != function_containing(v)) return false;
+    if (!in_ram(v - 4) || ((v - 4) & 0x00FFFFFFu) > 0x00FFFFFEu) return false;  // past RAM's end: no code to read
     uint16_t w;
     std::memcpy(&w, g_mem + (v - 4), 2);
     return (w & 0xF0FFu) == 0x400Bu || (w & 0xF000u) == 0xB000u || (w & 0xF0FFu) == 0x0003u;
@@ -210,7 +211,9 @@ std::atomic<unsigned> g_idle_waiters{0};
 void idle_wait() {
     std::unique_lock lock(g_idle_mutex);
     g_idle_waiters.fetch_add(1, std::memory_order_seq_cst);
-    g_idle_wake.wait_for(lock, std::chrono::milliseconds(1), [] { return g_irq_pending.load(std::memory_order_seq_cst); });
+    const auto pending = [] { return g_irq_pending.load(std::memory_order_seq_cst); };
+    if (g_irq_service) g_idle_wake.wait(lock, pending);
+    else g_idle_wake.wait_for(lock, std::chrono::milliseconds(1), pending);
     g_idle_waiters.fetch_sub(1, std::memory_order_seq_cst);
 }
 
@@ -237,7 +240,8 @@ void watch_store(uint32_t a, uint32_t n) {
 }
 #endif
 
-void wake_idle() {
+void request_irq_poll() {
+    g_irq_pending.store(true, std::memory_order_seq_cst);
     if (g_idle_waiters.load(std::memory_order_seq_cst) == 0) return;
     { std::lock_guard lock(g_idle_mutex); }
     g_idle_wake.notify_all();

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <format>
+#include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -355,14 +357,14 @@ Function Cfg::explore(uint32_t start, uint32_t bound) const {
         switch (in.op) {
         case Op::mov_l_pc: {
             const uint32_t lit = in.pc_address(pc);
-            if (record) f.literals[lit] = 4;
+            if (record) f.literals[lit] = 4;  // a longword: the larger of the two reads of one address
             if (boot_.mapped(lit, 4)) s.set(n, boot_.u32(lit));
             else if (record) f.bad.push_back(pc);
             break;
         }
         case Op::mov_w_pc: {
             const uint32_t lit = in.pc_address(pc);
-            if (record) f.literals[lit] = 2;
+            if (record) f.literals.try_emplace(lit, 2);  // keeps 4 where a mov.l reads the address too
             if (boot_.mapped(lit, 2)) s.set(n, static_cast<uint32_t>(static_cast<int16_t>(boot_.u16(lit))));
             else if (record) f.bad.push_back(pc);
             break;
@@ -399,6 +401,10 @@ Function Cfg::explore(uint32_t start, uint32_t bound) const {
             if (n == 15 && st.saved_valid) s.fp = st.saved, s.fp_known = st.saved_known;
             else s.fp = 0, s.fp_known = 0;
             if (record) f.changes_fp_mode = true;
+            break;
+        // A new SR may select the other bank of r0-r7 (SR.RB): nothing known of them survives it.
+        case Op::ldc_sr: case Op::ldc_l_sr:
+            s.forget(0x00FF);
             break;
         case Op::fschg:
             s.fp ^= kFpSz;
@@ -647,6 +653,15 @@ Function Cfg::explore(uint32_t start, uint32_t bound) const {
     std::ranges::sort(f.insns);
     for (const JumpTable& t : f.jtabs) f.movas.erase(t.table);
     std::ranges::sort(f.fp_modes);
+    // An instruction reached in two modes that differ in a bit its meaning depends on (a delay slot
+    // also branched to, after a mode change) has no one meaning: unproven, so the function is
+    // lifted with the mode read at run time rather than in one of the two.
+    for (size_t i = 1; i < f.fp_modes.size(); ++i) {
+        const auto& [pc, mode] = f.fp_modes[i];
+        if (pc == f.fp_modes[i - 1].first && ((mode ^ f.fp_modes[i - 1].second) & fp_needs(insn(pc))))
+            f.fp_unknown.push_back(pc);
+    }
+    f.fp_modes.erase(std::unique(f.fp_modes.begin(), f.fp_modes.end()), f.fp_modes.end());
     for (auto* v : {&f.bad, &f.bad_slots, &f.slot_targets, &f.icalls, &f.itails, &f.fp_unknown, &f.fp_wrong, &f.fp_leaks}) {
         std::ranges::sort(*v);
         v->erase(std::unique(v->begin(), v->end()), v->end());
@@ -984,11 +999,23 @@ void Cfg::run() {
     rejected_.clear();
     add_start(boot_.entry(), Origin::Entry);
     if (build_) {
-        if (build_->interrupt_entry) add_start(build_->interrupt_entry, Origin::Entry);
-        for (const uint32_t entry : build_->extra_entries) add_start(entry, Origin::Entry);
+        // The known-build table's entries must name code in the image: one that doesn't (a typing
+        // slip) would otherwise be dropped without a word, and its function never found.
+        const auto entry = [&](uint32_t a, std::string_view what) {
+            if (!in_image(a)) throw std::runtime_error(std::format("{} {:08x} isn't an instruction's address in the boot file", what, a));
+            add_start(a, Origin::Entry);
+        };
+        if (build_->interrupt_entry) entry(build_->interrupt_entry, "KnownBuild::interrupt_entry");
+        for (const uint32_t a : build_->extra_entries) entry(a, "KnownBuild::extra_entries:");
         for (const auto& table : build_->callback_tables)
-            for (uint32_t i = 0; i < table.count; ++i)
-                add_start(guest_code_address(boot_.u32(table.address + i * table.stride)), Origin::Entry);
+            for (uint32_t i = 0; i < table.count; ++i) {
+                const uint32_t at = table.address + i * table.stride;
+                if (!boot_.mapped(at, 4))
+                    throw std::runtime_error(std::format("KnownBuild::callback_tables: entry {} of the table at {:08x} ({:08x}) "
+                                                         "is outside the boot file", i, table.address, at));
+                // An entry outside the image (null: an empty slot) isn't code; add_start passes it by.
+                add_start(guest_code_address(boot_.u32(at)), Origin::Entry);
+            }
     }
     const auto seed = [&] { return seed_literals() || seed_data_pointers() || seed_gaps() || seed_stubs(); };
     for (;;) {
