@@ -108,13 +108,41 @@ void widen_to(float target) {
 // archives are models, stages, sprites, sound and streamed music); its attract demo is drawn live.
 bool movie_playing() { return false; }
 
-// HUD placement (dreamcast/src/hud.hpp): none. The race HUD stays in the
-// middle 4:3, as the game draws it. Its corner pieces (the destination and
-// time, the load and pay, the speedometer) would be joined into one group by
-// what passes between them (the mirror, a lens flare's rings, SHIFT UP!), so
-// they would jump between the corners and the middle as those come and go.
+// HUD placement (dreamcast/src/hud.hpp). In the cab, the race HUD's corner
+// pieces move out to the wide screen's corners, keeping the game's margins:
+// the destination and time limit, the load and pay, the speedometer and
+// gears. All of them are sprites in front (z 1e17 to 1.25e17); a lens flare's
+// rings, at the far plane, aren't HUD (minimum_depth). Two pieces at the HUD's
+// depth stay where the game draws them: the mirror (x 160-480, y 0-96),
+// which touches both top panels, and SHIFT UP! (192-432, 304-368), which
+// touches the speedometer; either would join the corners into one group in
+// the middle. Only for the cab's layout, recognised by its mirror's left
+// sprite at 160,0-416,96: any other view keeps the HUD in the middle 4:3.
 bool menu_scene() { return false; }
-hud::Viewports hud_viewports(const ta::Scene&) { return {}; }
+hud::Viewports hud_viewports(const ta::Scene& scene) {
+    hud::Viewports out;
+    if (!(widening() > 1.0f)) return out;
+    bool cab = false;
+    for (const ta::Strip& s : scene.strips(ta::kTranslucent)) {
+        if (!s.sprite || s.count < 3 || size_t(s.first) + s.count > scene.vertices.size()) continue;
+        const ta::Vertex* v = scene.vertices.data() + s.first;
+        float x0 = v[0].x, x1 = v[0].x, y0 = v[0].y, y1 = v[0].y;
+        for (uint32_t k = 1; k < s.count; ++k)
+            x0 = std::min(x0, v[k].x), x1 = std::max(x1, v[k].x), y0 = std::min(y0, v[k].y), y1 = std::max(y1, v[k].y);
+        const auto at = [](float a, float b) { return std::fabs(a - b) <= 1.0f; };
+        if (at(x0, 160.0f) && at(y0, 0.0f) && at(x1, 416.0f) && at(y1, 96.0f) && v[0].z >= 1e16f) {
+            cab = true;
+            break;
+        }
+    }
+    if (!cab) return out;
+    out.player[0] = out.safe[0] = {0.0f, 0.0f, 640.0f, 480.0f};
+    out.count = 1;
+    out.minimum_depth = 1e16f;
+    out.centred[0] = {160.0f, 0.0f, 320.0f, 96.0f};
+    out.centred[1] = {192.0f, 304.0f, 240.0f, 64.0f};
+    return out;
+}
 bool frame_rate_choice() { return false; }
 void set_frame_rate(unsigned, double) {}
 

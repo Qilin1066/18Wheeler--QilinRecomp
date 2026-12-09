@@ -86,7 +86,10 @@
 - Interrupts: Metropolis Street Racer delivers them through `graphics_interrupt` and `system_bus_interrupt` too, so `dreamcast/src/interrupts.cpp` and `game.hpp` are the same in both.
 - Recompiler: `recomp/src/` and `recomp/runtime/` are the same as Metropolis Street Racer's. This game's builds and disc are in `wheeler/recomp/known_builds.cpp`; fatal messages still start `wheeler:` (from `QILIN_APP`).
 
-- Renderer and HUD: Toy Commander's HUD placement (`dreamcast/src/hud.cpp`) is shared, and the renderer, video code and pixel shader are the same in all three ports. This game gives no HUD viewports, so its race HUD stays in the middle 4:3: its corner pieces are joined by what passes between them (the mirror, a lens flare, SHIFT UP!) and would jump between the corners and the middle.
+- Renderer and HUD: Toy Commander's HUD placement (`dreamcast/src/hud.cpp`) is shared, and the renderer, video code and pixel shader are the same in all three ports. This game's HUD placement is below (the race HUD in the cab).
+
+- Widescreen, the stage intro: the stage map, a panel against the screen's left edge beside the harbour it flies over, is shown at 4:3 as the game composed it, so its edge no longer ends in the middle of the screen with the world beyond it. The black fade between the intro's scenes (a sprite twice the screen's width) now covers the whole wide screen, not a 4:3 box.
+- Widescreen, the race HUD in the cab: its corner pieces move out to the wide screen's corners, keeping the game's margins: the destination and time limit, the load and pay, the speedometer and gears. The mirror and SHIFT UP! stay where the game draws them, and a lens flare's rings are left out (`wheeler/src/game.cpp`, `hud_viewports`), so the corners never join into one group in the middle. Only the cab's layout, recognised by its mirror, is placed: Versus and other views keep the HUD in the middle 4:3.
 
 ### Shared runtime from Metropolis Street Racer (its 0.11.5, 0.11.6 and main since)
 
