@@ -286,6 +286,21 @@ void report_crashes() {
 #endif
 }
 
+// Windows: the process above normal priority (QILIN_PRIORITY=normal leaves it), so a busy
+// machine's other programs (a build, a second game) don't take the processor from the game's
+// threads: guest time runs from the host's clock, and a guest thread left waiting for its turn
+// misses vertical blanks and shows the same picture again. Grabbed by the Ghoulies' worst frame
+// under a background build went from 1585 ms to about 150 ms with it. Nothing elsewhere (Linux
+// and macOS need privileges to raise a priority).
+void run_above_background() {
+#ifdef _WIN32
+    const char* priority = std::getenv("QILIN_PRIORITY");
+    if (priority && std::strcmp(priority, "normal") == 0) return;
+    if (!SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS))
+        rt::log("wheeler: the process's priority stays normal (error %lu)", static_cast<unsigned long>(GetLastError()));
+#endif
+}
+
 int run(int argc, char** argv) {
     // Windows: the arguments as UTF-8, from the UTF-16 command line (the disc's path may be any text).
     const qilin::CommandLine command_line(argc, argv);
@@ -299,6 +314,7 @@ int run(int argc, char** argv) {
     open_log();
 #endif
     report_crashes();
+    run_above_background();
     // The host layer's fatal errors (Vulkan, SDL, the sound device) end the game as its own do.
     qilin::host::set_fatal_handler([](const char* message) { rt::fatal("%s", message); });
     dreamcast::set_command_line(argc, argv);  // for the menu's "Restore and restart"

@@ -12,6 +12,12 @@
 - Resume Katana tasks through the game's context save and restore routines.
 - Keep unchanged generated sources available for incremental host builds.
 
+### Performance (ideas from Grabbed by the Ghoulies' 0.51.0)
+
+- Windows: the process runs at above-normal priority (`QILIN_PRIORITY=normal` keeps it normal). Under 16 busy background processes on a 16-thread machine, the Arcade smoke run (2400 pictures) took 393 s at normal priority, the game starved of its vertical blanks, its longest gap between renders 3.8 s, 545 ms in the race; at above normal it took 88.5 s, as unloaded (88.7 s), its gaps in the race 34 to 67 ms.
+- `QILIN_RENDER_STATS`: every 600 renders, the time building the scene, waiting for the previous render's GPU work, recording, the GPU's own (timestamps) and the longest gap between renders. Arcade at 1x: building 0.3 to 0.9 ms a render, GPU 0.1 to 0.5 ms, waiting 0.01 ms; at 6x the GPU takes 4 to 5 ms and the wait is still 0.01 ms.
+- Not taken, by those numbers: a second submission in flight (the next scene is already built while the last one draws, and the game's paced pictures leave the GPU idle, so nothing waits); a render thread (a render's CPU work is under 1 ms of a 33 ms picture, and the renderer reads textures from video memory as it draws, which an asynchronous render would have to snapshot); caches in front of the dispatch and texture lookups (both already open-addressed or direct-mapped); per-draw state caching (the per-strip state is a few bit operations, and dynamic state and push constants are already set only when they change).
+
 ### Port review
 
 - The game's end (SYSTEM, and `main`'s return) no longer runs static destructors under the sound and interrupt threads, and guest memory stays mapped until the process ends; a language above 5 is refused instead of becoming English.

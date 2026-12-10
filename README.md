@@ -84,6 +84,8 @@ Development switches, read at start-up. Those marked *set* are on when the varia
 | `QILIN_INPUT_LOG` (*set*) | Log every change of the pads' buttons. |
 | `QILIN_PRESENT_STATS` | Log presentation counts and timeouts every 10 seconds, not only when something timed out. |
 | `QILIN_SOUND_STATS` | Log the sound queue's statistics every 10 seconds, not only when the sound ran dry or dropped. |
+| `QILIN_RENDER_STATS` | Log every 600 renders where a render's time goes: building the scene, waiting for the previous render's GPU work, recording, the GPU's own time (timestamps), and the longest gap between renders. |
+| `QILIN_PRIORITY=normal` | Windows: keep the process at normal priority instead of above normal. |
 | `QILIN_SORT_BY_TRIANGLE` (*set*) | Sort the translucent list by triangle instead of per pixel. |
 | `QILIN_NO_DYNAMIC_BLEND` | Do not use `VK_EXT_extended_dynamic_state3` blend state, for a driver that misbehaves with it. |
 | `QILIN_NO_PRESENT_WAIT` | Do not use `VK_KHR_present_wait`, for a driver that misbehaves with it. |
