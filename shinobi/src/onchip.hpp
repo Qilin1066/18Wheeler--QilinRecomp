@@ -7,7 +7,7 @@
 
 #include <cstdint>
 
-namespace wheeler {
+namespace shinobi {
 
 void map_onchip();
 
@@ -15,4 +15,4 @@ void map_onchip();
 // the parts of the runtime that act on them: the interrupt priorities, say).
 uint32_t onchip_value(uint32_t address);
 
-}  // namespace wheeler
+}  // namespace shinobi

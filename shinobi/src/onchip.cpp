@@ -8,7 +8,7 @@
 #include "guest.hpp"
 #include "system.hpp"
 
-namespace wheeler {
+namespace shinobi {
 
 namespace rt = qilin::rt;
 
@@ -36,7 +36,9 @@ std::array g_registers{
     Register{0xFF000004u, 4, Kind::Stored, "PTEL", 0, 0},
     Register{0xFF000008u, 4, Kind::Stored, "TTB", 0, 0},
     Register{0xFF00000Cu, 4, Kind::Stored, "TEA", 0, 0},
-    // Initialisation can write TLB entries with address translation disabled.
+    // MMUCR: address translation stays off (AT, bit 0): the port has no MMU. Initialisation can
+    // write TLB entries with it off (the TLB arrays below). CCR: the caches' enables, write-back
+    // and invalidate bits; there are no caches here.
     Register{0xFF000010u, 4, Kind::Stored, "MMUCR (MMU control)", 0, 0, 1u},
     Register{0xFF00001Cu, 4, Kind::Stored, "CCR (cache control)", 0, 0},
     Register{0xFF000020u, 4, Kind::Stored, "TRA", 0, 0},
@@ -73,7 +75,7 @@ Register* find(uint32_t a) {
 }
 
 [[noreturn]] void unknown(uint32_t a, bool write, uint32_t v, unsigned n) {
-    rt::log("wheeler: the game %s an on-chip register the port doesn't know: %08X (%u bytes, value %08X)",
+    rt::log("%s: the game %s an on-chip register the port doesn't know: %08X (%u bytes, value %08X)", rt::app_name(),
             write ? "writes" : "reads", a, n, v);
     throw rt::Stop{rt::Stop::Unsupported, 0, a};  // the bus names the instruction
 }
@@ -87,9 +89,9 @@ uint32_t read(uint32_t a, unsigned n) {
 // A write to a register the port knows but can't follow: said as that, not as an unknown one.
 [[noreturn]] void unfollowable(const Register& r, uint32_t v, unsigned n) {
     if (r.kind == Kind::Fixed)
-        rt::log("wheeler: the game writes %s at %08X (%u bytes, value %08X), which the port keeps fixed", r.name, r.address, n, v);
+        rt::log("%s: the game writes %s at %08X (%u bytes, value %08X), which the port keeps fixed", rt::app_name(), r.name, r.address, n, v);
     else
-        rt::log("wheeler: the game writes %s at %08X (%u bytes, value %08X), setting bits %08X the port can't follow", r.name,
+        rt::log("%s: the game writes %s at %08X (%u bytes, value %08X), setting bits %08X the port can't follow", rt::app_name(), r.name,
                 r.address, n, v, v & r.forbid);
     throw rt::Stop{rt::Stop::Unsupported, 0, r.address};  // the bus names the instruction
 }
@@ -104,7 +106,7 @@ void write(uint32_t a, uint32_t v, unsigned n) {
         v &= ~4u;
     }
     // A new timer priority can unmask a timer's interrupt already due (dreamcast/src/sh4.cpp
-    // reads IPRA): the next poll looks, as Metropolis Street Racer's port does.
+    // reads IPRA): the next poll looks.
     const bool timer_priority_changed = a == 0xFFD00004u && r->value != v;
     r->value = v;
     if (timer_priority_changed) rt::request_irq_poll();
@@ -156,10 +158,10 @@ void note_reserved(uint32_t a, bool write, uint32_t v) {
     if (g_reserved_logged >= 8) return;
     ++g_reserved_logged;
 #ifdef QILIN_BRINGUP
-    rt::log("wheeler: %s area 7's reserved address %08X (value %08X), from %08X: ignored, as by the console",
+    rt::log("%s: %s area 7's reserved address %08X (value %08X), from %08X: ignored, as by the console", rt::app_name(),
             write ? "a write to" : "a read of", a, v, rt::g_pc);
 #else
-    rt::log("wheeler: %s area 7's reserved address %08X (value %08X): ignored, as by the console",
+    rt::log("%s: %s area 7's reserved address %08X (value %08X): ignored, as by the console", rt::app_name(),
             write ? "a write to" : "a read of", a, v);
 #endif
 }
@@ -168,8 +170,8 @@ void reserved_write(uint32_t a, uint32_t v, unsigned) { note_reserved(a, true, v
 void reserved_block(uint32_t a, const uint8_t*, unsigned) { note_reserved(a, true, 0); }
 
 // The caches' address and data arrays (0xF0000000-0xF7FFFFFF: instruction cache 0xF0/0xF1,
-// operand cache 0xF5 here, its address array 0xF4 in dreamcast/src/sh4.cpp; the TLB arrays 0xF2/0xF3/0xF6/0xF7 are not here). The port has no
-// caches: memory is always what the CPU last wrote, so the libraries' flushes and invalidations
+// operand cache 0xF5 here, its address array 0xF4 in dreamcast/src/sh4.cpp; the TLB arrays
+// 0xF2/0xF3/0xF6/0xF7 are above). The port has no caches: memory is always what the CPU last wrote, so the libraries' flushes and invalidations
 // (writes to an address array, 0x8C122C5C) have nothing to do, and a read finds no line valid.
 uint32_t cache_read(uint32_t, unsigned) { return 0; }
 void cache_write(uint32_t, uint32_t, unsigned) {}
@@ -202,4 +204,4 @@ uint32_t onchip_value(uint32_t address) {
     return r ? r->value : 0;
 }
 
-}  // namespace wheeler
+}  // namespace shinobi

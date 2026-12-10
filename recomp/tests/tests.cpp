@@ -245,8 +245,15 @@ void test_boot_file() {
         }
         CHECK(threw);
         CHECK(known_build(boot->sha256) == nullptr);
-        const KnownBuild* game = known_build("0cc3b6eae916cf98482f6effc7bf2964dfcd44ae9c2dc91c16e059185324f806");
-        CHECK(game && game->file == "1ST_READ.BIN" && game->version == "V1.700" && game->product_number == "MK-5106450");
+        // The game's own table (<game>/recomp/known_builds.cpp): each build found by its SHA-256,
+        // and each supported disc's program one of them.
+        CHECK(!known_builds().empty());
+        for (const KnownBuild& build : known_builds())
+            CHECK(build.sha256.size() == 64 && known_build(build.sha256) == &build && !build.file.empty());
+        for (const SupportedDisc& disc : supported_discs()) {
+            const KnownBuild* program = known_build(disc.sha256);
+            CHECK(program && program->file == disc.program && program->product_number == disc.product && program->version == disc.version);
+        }
         const std::string json = to_json(*boot, nullptr);
         CHECK(json.contains("\"build\": null"));
         CHECK(json.contains("\"load_address\": \"0x8C010000\""));
@@ -1156,6 +1163,46 @@ void test_floating_point() {
         ftrv(m, x, 0);
         for (unsigned r = 0; r < 4; ++r) CHECK(x[r] == bits(float(4321 * (r + 1))));
     }
+    // ftrv four rows at a time (SSE2, NEON) gives ftrv_scalar's bits: random operands of every
+    // size, sign and kind (zeros, denormals, infinities, NaNs, terms that cancel), rounded to
+    // nearest and toward zero (the game's FPSCR.RM = 1).
+    {
+        uint64_t state = 0x9E3779B97F4A7C15ull;
+        const auto next = [&] {
+            state ^= state << 13, state ^= state >> 7, state ^= state << 17;
+            return state;
+        };
+        const auto operand = [&]() -> uint32_t {
+            const uint64_t r = next();
+            const auto high = static_cast<uint32_t>(r >> 32);
+            switch (r % 16) {
+            case 0: return 0;
+            case 1: return 0x80000000u;
+            case 2: return high & 0x807FFFFFu;                       // a denormal (or zero)
+            case 3: return 0x7F800000u | (high & 0x80000000u);       // an infinity
+            case 4: return 0x7F800001u | (high & 0x807FFFFFu);       // a NaN
+            case 5: return bits(static_cast<float>(static_cast<int>(high % 128) - 64));  // small integers
+            case 6: return (high & 0x80000000u) | ((0x70u + static_cast<uint32_t>(r >> 8) % 32u) << 23) | (static_cast<uint32_t>(r >> 16) & 0x7FFFFFu);
+            default: return high;
+            }
+        };
+        unsigned differences = 0;
+        for (const int mode : {FE_TONEAREST, FE_TOWARDZERO}) {
+            std::fesetround(mode);
+            for (int trial = 0; trial < 200000; ++trial) {
+                uint32_t matrix_bits[16], fast[8], slow[8];
+                for (uint32_t& m : matrix_bits) m = operand();
+                for (unsigned k = 0; k < 8; ++k) fast[k] = slow[k] = operand();
+                // Now and then a row whose first and third terms cancel.
+                if (trial % 7 == 0) matrix_bits[8] = matrix_bits[0] ^ 0x80000000u, fast[6] = slow[6] = slow[4];
+                ftrv(matrix_bits, fast, 4);
+                ftrv_scalar(matrix_bits, slow, 4);
+                if (std::memcmp(fast, slow, sizeof fast) != 0) ++differences;
+            }
+        }
+        std::fesetround(FE_TONEAREST);
+        CHECK(differences == 0);
+    }
     CHECK(fsrra(bits(4.0f)) == bits(0.5f));
     fsca(0, bank, 0);
     CHECK(bank[0] == 0 && bank[1] == bits(1.0f));
@@ -1489,7 +1536,7 @@ void check_disc_contents(const GdRom& disc, const SyntheticDisc& s) {
 
 void test_gdrom() {
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / "qilin_wheeler_tests";
+    const fs::path dir = fs::temp_directory_path() / (std::string("qilin_") + rt::app_name() + "_tests");
     fs::remove_all(dir);
     fs::create_directories(dir);
     SyntheticDisc s;
@@ -1547,7 +1594,7 @@ void test_gdrom() {
             CHECK(!disc->read(45039, 12, span));
             CHECK(std::ranges::all_of(span, [](uint8_t byte) { return byte == 0xA5; }));
 
-            auto drive = wheeler::Drive::of_image(*disc);
+            auto drive = shinobi::Drive::of_image(*disc);
             const auto await_batch = [&](uint32_t sector, uint32_t count, uint8_t* out) {
                 const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
                 do {
@@ -1583,7 +1630,7 @@ void test_gdrom() {
             std::array<uint8_t, 4 * 2048> span{};
             const auto result = disc->read(45003, 4, span);
             CHECK(!result && result.error().contains("45005") && result.error().contains("invalid Mode 1"));
-            auto drive = wheeler::Drive::of_image(*disc);
+            auto drive = shinobi::Drive::of_image(*disc);
             drive->prefetch(45003, 4);  // includes a bad sector beyond the current DMA
             CHECK(drive->read_many(45003, 1, span.data()));
             CHECK(std::memcmp(span.data(), s.at(45003), 2048) == 0);
@@ -1611,6 +1658,7 @@ void test_gdrom() {
     }
 
     // ---- a raw data track past 99 minutes: the header's minute goes on in hex (0xA2 is 102) ----
+    // (18 Wheeler's disc has its boot file at sector 547,944, minute 0xC1; the reader refused it.)
     write_file(dir / "far (Track 6).bin", raw_track(nullptr, 460000, 4));
     write_file(dir / "far.gdi", "6\n"
                                 "1 0 4 2352 \"disc (Track 1).bin\" 0\n"
@@ -1781,7 +1829,7 @@ void test_gdrom() {
 // program, and inputs that can't be read; and .chd images libchdr refuses.
 void test_identify() {
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / "qilin_wheeler_identify";
+    const fs::path dir = fs::temp_directory_path() / (std::string("qilin_") + rt::app_name() + "_identify");
     fs::remove_all(dir);
     fs::create_directories(dir);
     SyntheticDisc s;
@@ -1827,10 +1875,13 @@ void test_identify() {
     CHECK(absent.message == "This disc (A SYNTHETIC DISC, product T-00000, version 1.002) has no ALT.BIN, the game's program. "
                             "This download is for Fixture (World), T-00000 version 1.002.");
     CHECK(identify(cue, "No Such Build", discs).code == 2);
-    // The real table: this synthetic disc has a different boot program.
+    // The real table: this synthetic disc isn't the game.
     CHECK(supported_discs().size() == 1 && supported_discs()[0].sha256.size() == 64);
-    const Identity real = identify(cue, "18 Wheeler: American Pro Trucker (Europe)");
-    CHECK(!real.ok && real.code == 3 && real.message.ends_with("This download is for 18 Wheeler: American Pro Trucker (Europe), MK-5106450 version 1.700."));
+    const SupportedDisc& ours = supported_discs()[0];
+    const Identity real = identify(cue, ours.title);
+    CHECK(ours.version.starts_with("V"));
+    CHECK(!real.ok && real.code == 3 &&
+          real.message.ends_with(std::format("This download is for {}, {} version {}.", ours.title, ours.product, ours.version.substr(1))));
     // The JSON: one object, the message escaped.
     Identity quoted = right;
     quoted.message = "a \"quote\"\\ and\na line";
@@ -1870,7 +1921,7 @@ constexpr uint32_t kSite = 0x8C000108u, kSp = 0x8C00F000u;
 int middle_done = 0;
 void inner(rt::Context& c) {
     c.r[15] = kSp;
-    c.ret = kSite & 0x1FFFFFFFu;  // Katana may return via the physical alias
+    c.ret = kSite & 0x1FFFFFFFu;  // longjmp: back to setjmp's caller, through the physical alias as a library may
 }
 void middle(rt::Context& c) {
     c.r[15] = kSp - 64;
@@ -2015,7 +2066,7 @@ void scheduler(rt::Context& c, int rounds) {
 // The launcher's replacement: what the game is restarted with, and its argument block.
 
 void test_transfer_ranges() {
-    using namespace wheeler::transfer;
+    using namespace shinobi::transfer;
     CHECK(read_bytes(150, 1) == 2048u);
     CHECK(!read_bytes(149, 1) && !read_bytes(150, 0));
     CHECK(read_bytes(150, 0x1FFFFF) == 0xFFFFF800u);
@@ -2165,7 +2216,7 @@ void test_arm_lifter_jumps() {
 
 // The font served in place of the boot ROM's: the scaling, and the layout the game's library reads.
 void test_romfont() {
-    namespace rf = wheeler::romfont;
+    namespace rf = shinobi::romfont;
     // A single pixel: a 3x3 block at three times the size, which halves to (0,0), (1,0) and (0,1)
     // (two or more of their four pixels set) but not (1,1) (one).
     std::vector<uint8_t> dot(8 * 16, 0);
@@ -2205,10 +2256,10 @@ void test_folder_drive() {
     write(dir / "a.bin", "hello");
     write(dir / "sub" / "b.txt", std::string(3000, 'b'));
     std::string why;
-    CHECK(wheeler::Drive::of_folder(dir, why) == nullptr);  // no disc.json: the disc's sectors unknown
+    CHECK(shinobi::Drive::of_folder(dir, why) == nullptr);  // no disc.json: the disc's sectors unknown
     write(dir / "disc.json", R"({"files": [{"path": "A.BIN", "sector": 50000, "size": 4},
         {"path": "SUB/B.TXT", "sector": 50010, "size": 3000}]})");
-    CHECK(wheeler::Drive::of_folder(dir, why) == nullptr);  // A.BIN's size differs
+    CHECK(shinobi::Drive::of_folder(dir, why) == nullptr);  // A.BIN's size differs
     write(dir / "disc.json", R"({"files": [{"path": "A.BIN", "sector": 50000, "size": 5},
         {"path": "SUB/B.TXT", "sector": 50010, "size": 3000}]})");
     const std::string good_layout = R"({"files": [{"path":"A.BIN","sector":50000,"size":5},
@@ -2228,14 +2279,14 @@ void test_folder_drive() {
     };
     for (const auto& bad : bad_layouts) {
         write(dir / "disc.json", bad);
-        CHECK(wheeler::Drive::of_folder(dir, why) == nullptr);
+        CHECK(shinobi::Drive::of_folder(dir, why) == nullptr);
         CHECK(!why.empty());
     }
     write(dir / "disc.json", "\xEF\xBB\xBF" + good_layout);
     write(dir / "IP.BIN", std::string(32769, 'I'));
-    CHECK(wheeler::Drive::of_folder(dir, why) == nullptr && why.find("32 KB") != std::string::npos);
+    CHECK(shinobi::Drive::of_folder(dir, why) == nullptr && why.find("32 KB") != std::string::npos);
     write(dir / "IP.BIN", std::string(32768, 'I'));
-    auto drive = wheeler::Drive::of_folder(dir, why);
+    auto drive = shinobi::Drive::of_folder(dir, why);
     CHECK(drive != nullptr);
     if (!drive) return;
     uint8_t s[2048];
@@ -2277,13 +2328,13 @@ void test_folder_drive() {
     write(dir / "sub" / unicode_name, "extra");
     write(dir / "disc.json", R"({"files": [{"path":"A.BIN","sector":50000,"size":5},
         {"path":"SUB/B.TXT","sector":50010,"size":3000},{"path":"sub/\u00e9dit{a}.bin","sector":50012,"size":5}]})");
-    drive = wheeler::Drive::of_folder(dir, why);
+    drive = shinobi::Drive::of_folder(dir, why);
     CHECK(drive && drive->read(50012, s) && std::memcmp(s, "extra", 5) == 0);
     drive.reset();
     fs::remove(dir / "sub" / unicode_name);
     write(dir / "disc.json", good_layout);
     for (unsigned i = 0; i < 200; ++i) fs::create_directories(dir / ("directory_" + std::to_string(i)));
-    drive = wheeler::Drive::of_folder(dir, why);
+    drive = shinobi::Drive::of_folder(dir, why);
     CHECK(drive != nullptr);
     if (drive) {
         CHECK(drive->read(45016, s));
@@ -2303,7 +2354,7 @@ void test_folder_drive() {
     // Windows' legacy host path limit may reject this fixture first.
     const auto long_name = dir / std::string(222, 'N');
     write(long_name, "x");
-    CHECK(wheeler::Drive::of_folder(dir, why) == nullptr && why.find("too long") != std::string::npos);
+    CHECK(shinobi::Drive::of_folder(dir, why) == nullptr && why.find("too long") != std::string::npos);
     fs::remove(long_name);
 #endif
     fs::remove_all(dir);
@@ -2358,7 +2409,7 @@ extern const size_t g_jump_site_count = 3;
 void test_rtc() {
     namespace rt = qilin::rt;
     constexpr uint32_t base = 0xA0710000u;
-    wheeler::map_rtc();
+    shinobi::map_rtc();
     const auto read_time = [&] {
         for (;;) {
             const uint32_t high = rt::bus_read(base, 4), low = rt::bus_read(base + 4, 4);
@@ -2414,7 +2465,7 @@ void test_rtc() {
 
 void test_tlb_arrays() {
     namespace rt = qilin::rt;
-    wheeler::map_onchip();
+    shinobi::map_onchip();
     constexpr uint32_t pteh = 0xFF000000u, ptel = 0xFF000004u, ptea = 0xFF000034u;
     constexpr uint32_t mmucr = 0xFF000010u;
     constexpr uint32_t page = 0x0C10400Du, data = 0x0C2081F4u;
@@ -2487,10 +2538,38 @@ void test_interrupt_unblock() {
     rt::g_irq_pending.store(false);
 }
 
+// ldtlb: privileged, and done by the port's hook (rt::g_load_tlb); with none, it stops.
+void test_ldtlb_hook() {
+    namespace rt = qilin::rt;
+    static int loads = 0;
+    rt::Context c{};
+    const auto stops = [&] {
+        try {
+            rt::ldtlb(c, 0x8C000100u);
+        } catch (const rt::Stop& stop) {
+            return stop.kind == rt::Stop::Unsupported && stop.pc == 0x8C000100u;
+        }
+        return false;
+    };
+    c.sr = rt::kSrMd;
+    CHECK(stops());  // no hook
+    rt::g_load_tlb = [] { ++loads; };
+    c.sr = 0;
+    CHECK(stops() && loads == 0);  // user mode
+    c.sr = rt::kSrMd;
+    rt::ldtlb(c, 0x8C000100u);
+    CHECK(loads == 1);
+    rt::g_load_tlb = nullptr;
+}
+
+// What only this game's port has: <game>/src/game_tests.inc, which gives test_game.
+#include "game_tests.inc"
+
 int main() {
     test_store_queue();
     test_tlb_arrays();
     test_interrupt_unblock();
+    test_ldtlb_hook();
     test_rtc();
     test_sha256();
     test_decoder();
@@ -2506,6 +2585,7 @@ int main() {
     test_guest_threads();
     test_folder_drive();
     test_transfer_ranges();
+    test_game();
     test_arm_decoder();
     test_arm_lifter_jumps();
     test_romfont();

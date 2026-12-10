@@ -1,5 +1,4 @@
-// AICA sound CPU and interrupt controller, adapted from Metropolis Street
-// Racer's (msr/src/sound_cpu.cpp, kept in step). Runtime code: no std::format.
+// Runtime code: no std::format.
 //
 // The sound CPU's side of the chip, from the AICA's published register map:
 //   0x2890, 0x2894, 0x2898  timers A, B, C: bits 7-0 the count, bits 10-8 the
@@ -15,7 +14,7 @@
 //                           interrupt; the sound CPU writes MCIPD bit 5 to raise it
 //   0x2D00  INTREQ  (the sound CPU reads) the level of the interrupt taken
 //   0x2D04  INTCLEAR (it writes 1) the end of it: the next can come
-// The driver's FIQ handler (0x244 in MANATEE.DRV) reads INTREQ, switches on
+// The driver's FIQ handler (0x244 in Metropolis Street Racer's MANATEE.DRV) reads INTREQ, switches on
 // the level (2: timer A, 5: the SH-4's interrupt), acknowledges in SCIRE and
 // ends with INTCLEAR.
 #include "sound_cpu.hpp"
@@ -25,9 +24,12 @@
 #include <bit>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <cstdio>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include "aica.hpp"
@@ -35,10 +37,11 @@
 #include "clock.hpp"
 #include "pvr.hpp"
 #include "sha256.hpp"
+#include "sound.hpp"
 #include "system.hpp"
 
 namespace qilin::arm_rt {
-extern const char g_driver_sha256[];
+extern const char g_driver_sha256[];  // the lifted driver's (qilin armlift's arm_table.cpp)
 }
 
 namespace qilin::armgen {
@@ -46,7 +49,7 @@ void arm_000000(qilin::arm_rt::Context& c);  // the reset vector (qilin armlift'
 void arm_00001c(qilin::arm_rt::Context& c);  // the FIQ vector
 }  // namespace qilin::armgen
 
-namespace wheeler::sound_cpu {
+namespace shinobi::sound_cpu {
 
 namespace arm = qilin::arm_rt;
 namespace rt = qilin::rt;
@@ -69,13 +72,28 @@ struct Timer {
 uint32_t g_scieb = 0, g_scipd = 0, g_scilv[3] = {}, g_mcieb = 0, g_mcipd = 0;
 uint32_t g_level = 0;        // INTREQ: the level of the interrupt being taken
 bool g_in_service = false;   // between taking an interrupt and INTCLEAR
-// An ARM bus access and a reset write must not overlap. Reset goes through
-// the register hook before AICA takes its mixer lock. Recursive for an ARM
-// access to its own reset register.
-std::recursive_mutex g_arm_bus;
+// An ARM access and a reset write must not overlap. Reset goes through the
+// register hook before AICA takes its mixer lock. A register access holds
+// this for the whole bus access; a sound RAM access holds the mixer's lock
+// (sound::lock, below), which a reset write takes too, so it needn't take this
+// as well. An ARM access to its own reset register reaches the reset with this
+// already held (t_bus_held).
+std::mutex g_arm_bus;
+thread_local bool t_bus_held = false;
+struct BusHold {
+    std::unique_lock<std::mutex> held{g_arm_bus, std::defer_lock};
+    BusHold() {
+        if (!t_bus_held) held.lock(), t_bus_held = true;
+    }
+    ~BusHold() {
+        if (held.owns_lock()) t_bus_held = false;
+    }
+    BusHold(const BusHold&) = delete;
+    BusHold& operator=(const BusHold&) = delete;
+};
 uint32_t g_reset = kResetBit;  // protected by g_lock
 bool g_worker_started = false;
-std::size_t g_driver_size = 0;  // the lifted driver's length, for its SHA-256 at each start
+std::optional<std::size_t> g_driver_size;  // the lifted driver's length, for its SHA-256 at each start
 std::atomic<uint64_t> g_generation{0};
 thread_local uint64_t g_active_generation = 0;  // set only on the ARM worker
 struct Reset {};
@@ -86,6 +104,33 @@ bool reset_pending() {
 
 void check_reset() {
     if (reset_pending()) throw Reset{};
+}
+
+// The ARM's hold on sound::lock for its sound RAM accesses (the ARM's thread's only). Taken at an
+// access and kept until a register access (whose device functions take the lock themselves), a
+// sleep, or an access or poll that finds another thread (the SH-4's, the mixer's) waiting for
+// it, which then gets it before the ARM takes it again: some fifteen accesses a lock instead of
+// one. A reset takes the lock too, so none happens while it is held; it is checked for each time
+// it's taken. Never destroyed: the process can end with the ARM's thread holding it.
+std::unique_lock<std::mutex>& g_ram_hold = *new std::unique_lock<std::mutex>;
+void release_ram();
+void hold_ram() {
+    if (g_ram_hold.owns_lock()) {
+        if (!dreamcast::sound::lock_wanted()) return;
+        release_ram();
+    }
+    g_ram_hold = dreamcast::sound::lock();
+    check_reset();
+}
+void release_ram() {
+    if (!g_ram_hold.owns_lock()) return;
+    g_ram_hold.unlock();
+    // A waiter takes it within a few microseconds; one the system has put aside isn't waited
+    // for longer, so as not to hold up the ARM's timer interrupts.
+    if (!dreamcast::sound::lock_wanted()) return;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(50);
+    while (dreamcast::sound::lock_wanted() && std::chrono::steady_clock::now() < until) {
+    }
 }
 
 uint64_t samples_now() { return dreamcast::samples_at(dreamcast::guest_ns(), kRate); }
@@ -150,7 +195,33 @@ void take_fiq(arm::Context& c) {
 }
 
 unsigned g_idle = 0;  // polls in a row that found nothing to do
+
+// QILIN_SOUND_STATS: the driver's polls, accesses and interrupts every 10 s of guest time (the
+// ARM's thread only: its own counts, no locks).
+struct Stats {
+    uint64_t polls = 0, ram = 0, registers = 0, fiqs = 0, sleeps = 0;
+    uint64_t from = 0;  // the guest time counted from
+};
+Stats g_stats;
+const bool g_stats_on = [] {
+    const char* e = std::getenv("QILIN_SOUND_STATS");
+    return e && *e && *e != '0';
+}();
+void report_stats() {
+    const uint64_t now = dreamcast::guest_ns();
+    if (!g_stats.from) g_stats.from = now;
+    if (now - g_stats.from < 10'000'000'000u) return;
+    const double s = double(now - g_stats.from) / 1e9;
+    rt::log("sound CPU: %.0f polls, %.0f sound RAM and %.0f register accesses, %.0f FIQs and %.0f sleeps a second",
+            double(g_stats.polls) / s, double(g_stats.ram) / s, double(g_stats.registers) / s, double(g_stats.fiqs) / s,
+            double(g_stats.sleeps) / s);
+    g_stats = Stats{};
+    g_stats.from = now;
+}
+
 void poll(arm::Context& c) {
+    if (dreamcast::sound::lock_wanted()) release_ram();
+    if (g_stats_on) ++g_stats.polls, report_stats();
     check_reset();
     if (c.control & arm::kFiqDisable) return;
     unsigned level = 0;
@@ -166,13 +237,16 @@ void poll(arm::Context& c) {
             if (++g_idle >= 256) {
                 g_idle = 0;
                 const uint64_t ns = std::min<uint64_t>(samples_to_next_wrap(now) * 1'000'000'000u / kRate, 1'000'000u);
+                if (g_ram_hold.owns_lock()) g_ram_hold.unlock();
                 // A write can raise an interrupt or bring a timer deadline forward.
                 g_wake.wait_for(held, std::chrono::nanoseconds(ns));
+                if (g_stats_on) ++g_stats.sleeps;
             }
         }
     }
     if (level != 8) {
         g_idle = 0;
+        if (g_stats_on) ++g_stats.fiqs;
         take_fiq(c);
         return;
     }
@@ -181,7 +255,8 @@ void poll(arm::Context& c) {
 void run();
 
 void access_reset(bool write, uint32_t& v, unsigned shift, uint32_t mask) {
-    const std::lock_guard bus(g_arm_bus);
+    const BusHold bus;
+    const auto ram = dreamcast::sound::lock();  // no sound RAM access of the ARM's straddles it
     const std::lock_guard held(g_lock);
     if (!write) {
         v = (g_reset & mask) >> shift;
@@ -190,14 +265,16 @@ void access_reset(bool write, uint32_t& v, unsigned shift, uint32_t mask) {
     const uint32_t previous = g_reset;
     g_reset = (g_reset & ~mask) | ((v << shift) & mask);
     if (!((previous ^ g_reset) & kResetBit)) return;
-    // Katana uploads the program to address zero before releasing the reset: only the driver
-    // that was lifted may run. Checked here, at the release, on the SH-4's thread: the guest
-    // is sound RAM's only writer and can't change it during this store, and the sound CPU is
-    // still held. (Checked later on the sound CPU's thread, the guest's next stores could
-    // race the hash.) A mismatch stops the guest, with its backtrace.
-    if (!(g_reset & kResetBit) && qilin::sha256_hex({dreamcast::sound_ram(), g_driver_size}) != arm::g_driver_sha256) {
+    // A driver the boot program carries (18 Wheeler's) is uploaded to address zero before the
+    // reset is released: only the driver that was lifted may run. Checked here, at the release,
+    // on the SH-4's thread: the guest is sound RAM's only writer and can't change it during this
+    // store (the mixer's lock is held), and the sound CPU is still held. (Checked later on the
+    // sound CPU's thread, the guest's next stores could race the hash.) A mismatch stops the
+    // guest, with its backtrace.
+    if (!(g_reset & kResetBit) && g_driver_size &&
+        qilin::sha256_hex({dreamcast::sound_ram(), *g_driver_size}) != arm::g_driver_sha256) {
         g_reset = previous;
-        rt::log("wheeler: the sound RAM at reset release does not hold the lifted driver");
+        rt::log("%s: the sound RAM at reset release does not hold the lifted driver", rt::app_name());
         throw rt::Stop{rt::Stop::Unsupported, 0, 0x00702C00u};
     }
     g_in_service = false;
@@ -272,24 +349,26 @@ bool access(uint32_t off, bool write, uint32_t& v, unsigned size) {
 // Preserve access width so byte writes merge under the same lock as word writes.
 uint32_t reg_read(uint32_t off, unsigned n) {
     if ((n != 1 && n != 2 && n != 4) || (off & (n - 1u))) arm::stop(arm::Stop::Unsupported, arm::g_pc, off);
-    const std::lock_guard held(g_arm_bus);
+    if (g_stats_on) ++g_stats.registers;
+    release_ram();
+    const BusHold held;
     check_reset();
     return rt::bus_read(0x00700000u + off, n);
 }
 void reg_write(uint32_t off, uint32_t v, unsigned n) {
     if ((n != 1 && n != 2 && n != 4) || (off & (n - 1u))) arm::stop(arm::Stop::Unsupported, arm::g_pc, off);
-    const std::lock_guard held(g_arm_bus);
+    if (g_stats_on) ++g_stats.registers;
+    release_ram();
+    const BusHold held;
     check_reset();
     rt::bus_write(0x00700000u + off, v, n);
     g_idle = 0;
 }
 
 void execute() {
-    // (The driver in sound RAM was checked at the reset's release: access_reset.)
-    {
-        const std::lock_guard bus(g_arm_bus);
-        if (reset_pending()) return;
-    }
+    struct Release {
+        ~Release() { release_ram(); }
+    } const release;
     arm::Context c;
     g_idle = 0;
     arm::g_pc = 0;
@@ -304,7 +383,7 @@ void execute() {
                                                 "a jump to no function", "a return to an unexpected address",
                                                 "an operation the port doesn't support"};
         static_assert(std::size(kKind) == arm::Stop::Unsupported + 1, "a name for each of arm::Stop's kinds");
-        rt::log("wheeler: the sound driver stopped: %s at %06X (value %08X)", s.kind < std::size(kKind) ? kKind[s.kind] : "a stop of an unknown kind",
+        rt::log("%s: the sound driver stopped: %s at %06X (value %08X)", rt::app_name(), s.kind < std::size(kKind) ? kKind[s.kind] : "a stop of an unknown kind",
                 s.pc, s.value);
         for (std::FILE* out : {stderr, rt::log_file()}) {
             if (!out) continue;
@@ -313,7 +392,7 @@ void execute() {
         rt::end(3);
     } catch (const rt::Stop& s) {
         if (reset_pending()) return;
-        rt::log("wheeler: the sound driver hit a bus error at ARM PC %06X", arm::g_pc);
+        rt::log("%s: the sound driver hit a bus error at ARM PC %06X", rt::app_name(), arm::g_pc);
         for (std::FILE* out : {stderr, rt::log_file()}) {
             if (out) rt::report(out, s, nullptr);
         }
@@ -336,23 +415,44 @@ void run() {
 
 }  // namespace
 
-Session::Session(std::size_t driver_size) {
+Session::Session(std::optional<std::size_t> driver_size) {
     // The release's hash reads this much of sound RAM (2 MB): more would read past it.
     constexpr std::size_t kSoundRamBytes = 2u << 20;
-    if (driver_size > kSoundRamBytes)
-        rt::fatal("a sound driver of %zu bytes, which sound RAM (%zu bytes) can't hold", driver_size, kSoundRamBytes);
+    if (driver_size && *driver_size > kSoundRamBytes)
+        rt::fatal("a sound driver of %zu bytes, which sound RAM (%zu bytes) can't hold", *driver_size, kSoundRamBytes);
     g_driver_size = driver_size;
-    arm::g_ram_read = [](uint32_t off, unsigned size) {
-        const std::lock_guard held(g_arm_bus);
-        check_reset();
-        return rt::bus_read(0x00800000u + off, size);
-    };
-    arm::g_ram_write = [](uint32_t off, uint32_t value, unsigned size) {
-        const std::lock_guard held(g_arm_bus);
-        check_reset();
-        rt::bus_write(0x00800000u + off, value, size);
-        g_idle = 0;
-    };
+    // Sound RAM straight from the chip's array, under the lock its device functions take
+    // (aica.cpp's ram_read and ram_write: with this driver, the lock and a copy), held from
+    // access to access (hold_ram). Not through the bus: its lookup, and a lock for each access,
+    // cost the ARM's thread more than its own work. QILIN_TRACE_BUS, which lists the bus's
+    // accesses, keeps the bus.
+    if (!std::getenv("QILIN_TRACE_BUS")) {
+        arm::g_ram_read = [](uint32_t off, unsigned size) {
+            if (g_stats_on) ++g_stats.ram;
+            hold_ram();
+            uint32_t v = 0;
+            std::memcpy(&v, dreamcast::sound_ram() + off, size);
+            return v;
+        };
+        arm::g_ram_write = [](uint32_t off, uint32_t value, unsigned size) {
+            if (g_stats_on) ++g_stats.ram;
+            hold_ram();
+            std::memcpy(dreamcast::sound_ram() + off, &value, size);
+            g_idle = 0;
+        };
+    } else {
+        arm::g_ram_read = [](uint32_t off, unsigned size) {
+            const BusHold held;
+            check_reset();
+            return rt::bus_read(0x00800000u + off, size);
+        };
+        arm::g_ram_write = [](uint32_t off, uint32_t value, unsigned size) {
+            const BusHold held;
+            check_reset();
+            rt::bus_write(0x00800000u + off, value, size);
+            g_idle = 0;
+        };
+    }
     arm::g_reg_read = reg_read;
     arm::g_reg_write = reg_write;
     arm::g_poll = poll;
@@ -365,4 +465,4 @@ Session::~Session() {
     dreamcast::set_sound_cpu({});
 }
 
-}  // namespace wheeler::sound_cpu
+}  // namespace shinobi::sound_cpu

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Shared code with the other Dreamcast ports
+
+- The host and Dreamcast layers, the shared runtime files, the player kit's scripts and the CI workflows are now copies of Toy Commander--QilinRecomp's, kept identical by `tools/shared/sync.py`; the test `shared_files_check` fails when one differs (docs/shared-code.md). The project's own CI facts are in `tools/game.conf`.
+- The console below the lifted Shinobi (boot ROM calls, on-chip registers, real-time clock, ROM font, drive, sound CPU, with `port_test.cpp` and `aica_test.cpp`) moved from `wheeler/src/` to `shinobi/`, the same files as Metropolis Street Racer--QilinRecomp's (namespace `shinobi`); 18 Wheeler keeps its settings in `wheeler/src/main.cpp` (the European console's region, its sound driver's size). `wheeler_port` is now `shinobi_hw`, and `wheeler_port_test` is `shinobi_port_test`.
+- CMake: the shared functions `qilin_host_library`, `qilin_dreamcast_menu`, `qilin_dreamcast_tests` and `qilin_host_tests` (`host/host.cmake`, `dreamcast/dreamcast.cmake`); the targets are `qilin_host_wheeler` and `dreamcast_menu_wheeler`.
+- CD audio reaches the sound chip through `dreamcast::CdAudio` (the program's adapter over the disc image); the log, crash reports and the process's priority are the shared `dreamcast::program` (`program.cpp`) in place of the program's own copies. From Toy Commander: CD plays traced with `QILIN_TRACE_SOUND`, the renderer's pipeline saver at the lowest priority, and the renderer test's HUD checks on wide and split screens.
+
+
 ## [0.1.0] - 2026-12-10
 
 - Set up the C++23 Dreamcast recompiler, Vulkan 1.3 runtime and common Qilin launcher.

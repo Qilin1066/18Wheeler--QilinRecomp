@@ -23,7 +23,7 @@ namespace qilin {
 class GdRom;
 }
 
-namespace wheeler {
+namespace shinobi {
 
 struct DriveTrack {
     unsigned number;
@@ -62,4 +62,4 @@ protected:
     std::string error_;
 };
 
-}  // namespace wheeler
+}  // namespace shinobi

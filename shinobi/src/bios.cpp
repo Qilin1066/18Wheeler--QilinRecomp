@@ -14,7 +14,7 @@
 #include "bus.hpp"
 #include "system.hpp"
 
-namespace wheeler {
+namespace shinobi {
 
 namespace rt = qilin::rt;
 
@@ -25,24 +25,32 @@ constexpr uint32_t kSysinfo = 0x80000100u, kRomFont = 0x80000110u, kFlash = 0x80
                    kSystem = 0x80000140u;
 
 [[noreturn]] void unknown(const char* vector, rt::Context& c) {
-    rt::log("wheeler: the game makes a boot ROM call the port doesn't provide: %s, r7 = %d (r4 %08X, r5 %08X, r6 %08X), "
+    rt::log("%s: the game makes a boot ROM call the port doesn't provide: %s, r7 = %d (r4 %08X, r5 %08X, r6 %08X), "
             "returning to %08X",
-            vector, static_cast<int>(c.r[7]), c.r[4], c.r[5], c.r[6], c.pr);
+            rt::app_name(), vector, static_cast<int>(c.r[7]), c.r[4], c.r[5], c.r[6], c.pr);
     throw rt::Stop{rt::Stop::Unsupported, c.pr, c.r[7]};
 }
 
 // SYSINFO (vector 0x8C0000B0): r7 = 0 prepares 0x8C000068-0x8C00007F from the
 // console's flash memory; r7 = 3 returns where the console's 8-byte ID is.
+// The record's bytes 8 to 12 are the console's factory settings as ASCII digits
+// (bios.hpp, set_bios_region); its ID is zero. Metropolis Street Racer's
+// start-up (0x8C11A57C) reads only byte 12, the television standard, which it
+// prints as cblBroadcast.
 constexpr uint32_t kSysinfoArea = 0x8C000068u;
-uint8_t g_language = 1;
+bool g_installed = false;  // guest RAM is there to write
+bool g_regional = false;   // set_bios_region was called: bytes 8 to 11 are given too
+uint8_t g_country = '0', g_broadcast = '0', g_language = 1;
 void copy_sysinfo() {
+    if (!g_installed) return;
     uint8_t area[24] = {};
-    // Factory system properties for a retail European Dreamcast.
-    area[8] = '0';
-    area[9] = '0';
-    area[10] = '2';  // Europe
-    area[11] = static_cast<uint8_t>('0' + g_language);
-    area[12] = '1';   // PAL
+    if (g_regional) {
+        area[8] = '0';
+        area[9] = '0';
+        area[10] = g_country;
+        area[11] = static_cast<uint8_t>('0' + g_language);
+    }
+    area[12] = g_broadcast;
     std::memcpy(rt::g_mem + kSysinfoArea, area, sizeof area);
 }
 
@@ -75,14 +83,14 @@ uint32_t font_read(uint32_t a, unsigned n) {
     }
     static bool said = false;
     if (!said)
-        rt::log("wheeler: the game reads the boot ROM at %08X, outside the font's glyphs (the icons there are blank)", a);
+        rt::log("%s: the game reads the boot ROM at %08X, outside the font's glyphs (the icons there are blank)", rt::app_name(), a);
     said = true;
     return 0;
 }
 // A write to the boot ROM: said, and stopped with the address as the value and the instruction
 // left to the bus (the stop gave the address as the instruction and the value written as its value).
 void font_write(uint32_t a, uint32_t v, unsigned n) {
-    rt::log("wheeler: the game writes the boot ROM at %08X (%u bytes, value %08X), which is read-only", a, n, v);
+    rt::log("%s: the game writes the boot ROM at %08X (%u bytes, value %08X), which is read-only", rt::app_name(), a, n, v);
     throw rt::Stop{rt::Stop::Unsupported, 0, a};
 }
 
@@ -92,7 +100,7 @@ void font_write(uint32_t a, uint32_t v, unsigned n) {
 // use what it read (the comparison's T is overwritten at once).
 uint32_t rom_read(uint32_t a, unsigned) {
     static bool said = false;
-    if (!said) rt::log("wheeler: the game reads the boot ROM's code at %08X (0 given: the boot ROM isn't here)", a);
+    if (!said) rt::log("%s: the game reads the boot ROM's code at %08X (0 given: the boot ROM isn't here)", rt::app_name(), a);
     said = true;
     return 0;
 }
@@ -104,7 +112,7 @@ void rom_font(rt::Context& c) {
     case 1: c.r[0] = 0; return;
     case 2: return;
     default:
-        rt::log("wheeler: ROMFONT with r1 = %u, which the boot ROM doesn't have", c.r[1]);
+        rt::log("%s: ROMFONT with r1 = %u, which the boot ROM doesn't have", rt::app_name(), c.r[1]);
         throw rt::Stop{rt::Stop::Unsupported, c.pr, c.r[1]};
     }
 }
@@ -120,7 +128,7 @@ void flash(rt::Context& c) {
         const char* t = std::getenv("QILIN_TRACE_FLASH");
         return t && *t && *t != '0';
     }();
-    if (trace) rt::log("wheeler: FLASHROM %u r4 %08X r5 %08X r6 %08X from %08X", c.r[7], c.r[4], c.r[5], c.r[6], c.pr);
+    if (trace) rt::log("%s: FLASHROM %u r4 %08X r5 %08X r6 %08X from %08X", rt::app_name(), c.r[7], c.r[4], c.r[5], c.r[6], c.pr);
     switch (c.r[7]) {
     case 0: {
         uint32_t offset = 0, size = 0;
@@ -184,7 +192,7 @@ Request g_last;
 // So call 1 answers 3 once after the stream opens and after each piece, until
 // call 7 has been asked; 1 between pieces; 2, complete, once no data is left.
 // Abort (call 8) ends it. The disc is read a batch of sectors at a time, the next batch read
-// ahead on the drive's own thread (Metropolis Street Racer's, kept in step: drive.cpp).
+// ahead on the drive's own thread (drive.cpp).
 constexpr uint32_t kSectorBytes = transfer::kSectorBytes;
 constexpr uint32_t kReadBatch = Drive::kStreamBatchSectors;
 
@@ -210,7 +218,7 @@ void hint_stream(uint64_t bytes) {
 
 uint32_t g_next_id = 1;
 // The GD-ROM DMA's end (event 0xA40), raised as the DMA is done. Raising it only marks the
-// event in the system bus's interrupt status (wheeler/src/main.cpp): the game takes it at its next
+// event in the system bus's interrupt status (the port's main.cpp): the game takes it at its next
 // poll with level 4 unmasked, after the call that started the DMA, as on the console. (It was
 // held here until a later GDROM call with level 4 unmasked; the library's stream server makes
 // its calls masked, so it never came.)
@@ -229,7 +237,7 @@ void deliver_pending(rt::Context& c) {
 constexpr uint32_t kFrameOffset = 150;
 
 [[noreturn]] void gd_stop(rt::Context& c, const char* what, uint32_t value) {
-    rt::log("wheeler: GDROM: %s (%08X), returning to %08X", what, value, c.pr);
+    rt::log("%s: GDROM: %s (%08X), returning to %08X", rt::app_name(), what, value, c.pr);
     throw rt::Stop{rt::Stop::Unsupported, c.pr, value};
 }
 
@@ -463,10 +471,10 @@ void gdrom(rt::Context& c) {
     }
     static uint32_t lines = 0;
     if (++lines > 20000) return;  // enough to see what the game waits for, without filling the disc
-    if (repeats) rt::log("wheeler: GDROM:   (the call before, %u times more)", repeats);
+    if (repeats) rt::log("%s: GDROM:   (the call before, %u times more)", rt::app_name(), repeats);
     repeats = 0;
     std::copy(now, now + 5, last);
-    rt::log("wheeler: GDROM: call %u r4 %08X @r5 {%08X %08X} -> %08X, from %08X", r7, r4, w0, w1, c.r[0], from);
+    rt::log("%s: GDROM: call %u r4 %08X @r5 {%08X %08X} -> %08X, from %08X", rt::app_name(), r7, r4, w0, w1, c.r[0], from);
 }
 
 void gdrom_call(rt::Context& c) {
@@ -490,7 +498,7 @@ void gdrom_call(rt::Context& c) {
 // SYSTEM (vector 0x8C0000E0): the console's reset and its own menus, r4 saying which. The game
 // leaves through it (the soft reset, A + B + X + Y + Start, or its exit): the program ends.
 void system(rt::Context& c) {
-    rt::log("wheeler: the game hands back to the console (SYSTEM, r4 = %d): exiting", static_cast<int>(c.r[4]));
+    rt::log("%s: the game hands back to the console (SYSTEM, r4 = %d): exiting", rt::app_name(), static_cast<int>(c.r[4]));
     // rt::end, not std::exit: the sound and interrupt threads are still running, and static
     // destructors would destroy what they use under them.
     rt::end(0);
@@ -510,8 +518,32 @@ void set_vector(uint32_t vector, uint32_t target) { std::memcpy(rt::g_mem + vect
 
 void set_bus_event(void (*raise)(rt::Context& c, uint32_t event)) { g_raise_bus_event = raise; }
 
+void restart_bios() {
+    g_dma_end_unreported = false;
+    g_last = Request{};
+    cancel_stream();
+    g_dma_end_pending = false;
+}
+
+void set_bios_region(char country, char broadcast) {
+    if (country < '0' || country > '2' || broadcast < '0' || broadcast > '3')
+        rt::fatal("a console region the boot ROM doesn't have (country %d, television standard %d)", country, broadcast);
+    g_regional = true;
+    g_country = static_cast<uint8_t>(country), g_broadcast = static_cast<uint8_t>(broadcast);
+    copy_sysinfo();
+}
+
+void set_bios_language(unsigned language) {
+    // The factory record's digit, 0 to 5 (the settings file allows 1 to 4). Another was quietly
+    // made English; it is a caller's mistake, and says so.
+    if (language > 5) rt::fatal("language %u isn't one the console's settings have (0 to 5)", language);
+    g_language = static_cast<uint8_t>(language);
+    copy_sysinfo();
+}
+
 void install_bios(Drive& drive) {
     g_drive = &drive;
+    g_installed = true;
     copy_sysinfo();
     rt::provide(kCalls);
     // The font's part of the boot ROM (its 2 MB at 0x00000000; the font about 0.5 MB from 0x100020).
@@ -524,12 +556,4 @@ void install_bios(Drive& drive) {
     set_vector(0x8C0000E0u, kSystem);
 }
 
-}  // namespace wheeler
-
-void wheeler::set_bios_language(unsigned language) {
-    // The factory record's digit, 0 to 5 (the settings file allows 1 to 4). Another was quietly
-    // made English; it is a caller's mistake, and says so.
-    if (language > 5) rt::fatal("language %u isn't one the console's settings have (0 to 5)", language);
-    g_language = static_cast<uint8_t>(language);
-    copy_sysinfo();
-}
+}  // namespace shinobi

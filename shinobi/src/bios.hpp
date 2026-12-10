@@ -12,16 +12,28 @@
 
 #include "guest.hpp"
 
-namespace wheeler {
+namespace shinobi {
 
 class Drive;
 
 // Writes the vectors into guest RAM and registers their native code. The
 // GDROM calls read `drive` (which must outlive the run).
 void install_bios(Drive& drive);
+// The console the game finds in SYSINFO's record (0x8C000068, 24 bytes), whose
+// bytes 8 to 12 are ASCII digits: 8 and 9 '0'; 10 the country ('0' Japan, '1'
+// the Americas, '2' Europe); 11 the language ('0' Japanese, '1' English, '2'
+// German, '3' French, '4' Spanish, '5' Italian); 12 the television standard
+// ('0' NTSC, '1' PAL, '2' PAL-M, '3' PAL-N). By default only byte 12 is given,
+// '0' (Metropolis Street Racer's North American disc reads nothing else); a
+// port whose game reads the rest sets the region, and the language with it
+// (English until set_bios_language).
+void set_bios_region(char country, char broadcast);
 void set_bios_language(unsigned language);
 // How the boot ROM's calls raise a system bus event (the GD-ROM DMA's end,
-// 0xA40): the port's interrupt delivery (wheeler/src/game.cpp).
+// 0xA40): the port's interrupt delivery (its game.cpp).
 void set_bus_event(void (*raise)(qilin::rt::Context& c, uint32_t event));
+// A program start (Metropolis Street Racer's launcher.cpp): no GD-ROM request,
+// stream or DMA end carries over to the new program.
+void restart_bios();
 
-}  // namespace wheeler
+}  // namespace shinobi

@@ -42,7 +42,7 @@ void timer_interrupt(rt::Context& c, uint32_t intevt) {
     deliver_interrupt(c, intevt);
 }
 
-void set_console(unsigned language, bool) { wheeler::set_bios_language(language); }
+void set_console(unsigned language, bool) { shinobi::set_bios_language(language); }
 void on_sound_mode(void (*)(bool)) {}
 // The 3D camera widened for the screen (game.hpp). The game has no screen
 // mode of its own: its perspective setup (0x8C157AE0: angle, aspect

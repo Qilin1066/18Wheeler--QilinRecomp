@@ -95,6 +95,15 @@ Development switches, read at start-up. Those marked *set* are on when the varia
 | `QILIN_LOG=console` | iOS only: keep messages on the console instead of `log.txt` in the data folder. |
 | `QILIN_IOS_SELFTEST` | iOS only: the Simulator self test that `tools/player-kit/check-ios-kit.sh` runs. |
 
+## Source layout
+
+- `recomp/`: the recompiler (`qilin`) and the runtime lifted code runs on, as Metropolis Street Racer--QilinRecomp has them.
+- `shinobi/`: the console below the lifted Shinobi library, in namespace `shinobi`: the boot ROM's system calls, the SH-4's on-chip registers, the real-time clock, the boot ROM's font, the GD-ROM drive and the sound CPU running the lifted driver. Shared with Metropolis Street Racer--QilinRecomp, its master.
+- `dreamcast/` and `host/`: the Dreamcast hardware layer (renderer, sound chip, Maple, the F1 menu, the program's log and crash reports) and the host layer (window, Vulkan, sound, pads). Shared with every Dreamcast port; Toy Commander--QilinRecomp is their master.
+- `wheeler/`: what is 18 Wheeler's own: its program (`main.cpp`: the disc, its CD audio, the console's region, the boot), its side of `dreamcast/src/game.hpp` (`game.cpp`), its known build and its tests.
+
+Shared files are changed in their master and copied here with `tools/shared/sync.py`; the test `shared_files_check` fails when a copy differs ([docs/shared-code.md](docs/shared-code.md)).
+
 ## Base
 
 The project started from [MetropolisStreetRacer--QilinRecomp at `6a25055`](https://github.com/Qilin1066/MetropolisStreetRacer--QilinRecomp/commit/6a25055). See [THIRD_PARTY.md](THIRD_PARTY.md) for dependencies and licences.

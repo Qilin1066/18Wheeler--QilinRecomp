@@ -5,7 +5,7 @@
 
 #include "system.hpp"
 
-namespace wheeler::romfont {
+namespace shinobi::romfont {
 
 namespace {
 
@@ -85,4 +85,4 @@ const std::vector<uint8_t>& image() {
     return font;
 }
 
-}  // namespace wheeler::romfont
+}  // namespace shinobi::romfont
