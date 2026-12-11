@@ -45,11 +45,17 @@ constexpr ArmDispatchTable kRetailSoundDispatch[] = {
     {0x4DD4, 128, true}, {0x5394, 32, true}, {0x55E8, 16, true}, {0x5608, 16, true}, {0x5D8C, 16, true},
     {0x5DAC, 8, true}, {0x644C, 8, true}, {0x645C, 8, true}, {0x76C4, 11, false},
 };
+// Wait loops: 0x8C174CDA, in 0x8C174CA0, waits for the word at 0x8C3AB3D8 to change from the value
+// it read, calling entry 7 of the libraries' table at 0x8C3AB7E4 (0x8C17A100, an rts) each time
+// round, and gives up after 0x100000 rounds; only an interrupt's handler changes the word. The game
+// waits there for each picture, the menus and the race alike (docs/startup.md, "Waiting").
+constexpr uint32_t kRetailIdle[] = {0x8C174CDAu};
 // Start-up (0x8C010000) copies 0x8C010100-0x8C012160 to 0x8C004000 and runs it there.
 constexpr std::array<KnownBuild, 1> kKnownBuilds{{
     {.sha256 = "0cc3b6eae916cf98482f6effc7bf2964dfcd44ae9c2dc91c16e059185324f806",
      .file = "1ST_READ.BIN", .product_number = "MK-5106450", .version = "V1.700",
-     .title = "18 Wheeler: American Pro Trucker (Europe)", .setjmp = 0x8C195144u, .extra_entries = kRetailEntries, .variable_fp_bank = true,
+     .title = "18 Wheeler: American Pro Trucker (Europe)", .setjmp = 0x8C195144u, .idle = kRetailIdle, .extra_entries = kRetailEntries,
+     .variable_fp_bank = true,
      .interrupt_entry = 0x8C0040D4u, .dynamic_fp_entries = kRetailDynamicFp,
      .function_ranges = kRetailRanges, .callback_tables = kRetailCallbacks,
      .branch_tables = kRetailBranches, .jump_returns = kRetailJumpReturns,

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **The game no longer keeps a core busy waiting for each picture** (docs/startup.md, "Waiting"): its wait loop at `0x8C174CDA` is listed in the known-build table (`KnownBuild::idle`, as Metropolis Street Racer's is), so the game's thread sleeps until the next interrupt instead of going round about 540,000 times a picture. The Arcade smoke run (85 s): the game thread's CPU 83.8 s to 12.3 s, the process's 172.5 s to 100.6 s, the same pictures. The loop gives up after 0x100000 rounds, about twice what this PC went round, so a host twice as fast would have run into it.
+
 ### Shared code with the other Dreamcast ports
 
 - The host layer (`host/`) is its own shared group, `host`, carried by all three Dreamcast ports and Tokyo Bus Guide--QilinRecomp (PlayStation 2), with Toy Commander's as the master (`tools/shared/manifest.json`, `tools/shared/host.sha256`). Merged with Tokyo Bus Guide's: SMAA and FSR 1 in their own file (`host/src/post.cpp`), the pipeline cache's and cache files' code, the picture's layout, the sticks' dead zone; with vsync and low latency the swapchain keeps the fewest images, waits for a picture are bounded by the refresh's budget, and a dropped picture is reported. The data folder is `WHEELER_SAVE_DIR`, then `QILIN_SAVE_DIR`, then on Windows a kit's `data_folder`, then the per-user folder, as before. New host tests: `qilin_layout_test`, `qilin_pipeline_cache_test`, `qilin_paths_game_variable_test`, `qilin_audio_out_test`, `qilin_folder_lock_test`, `qilin_cache_file_test`, `qilin_analog_test`.
