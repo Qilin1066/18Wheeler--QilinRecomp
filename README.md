@@ -2,6 +2,8 @@
 
 A Dreamcast static recompilation project for **18 Wheeler: American Pro Trucker**. The project uses the C++23 recompiler, Vulkan 1.3 renderer, SDL3 host, F1 menu and Qilin player-kit launcher from MetropolisStreetRacer--QilinRecomp. Players supply their own disc image. The repository contains source and build infrastructure.
 
+In F1, tick **Original** to compare the original picture with your current display settings. Untick it to restore your settings.
+
 ## Development status
 
 The European GD-ROM boots on Windows and enters the opening Key West race. Testing has covered the race timeout, Continue retry, and the game's VMU Save and Load commands. The Key West audio capture no longer clips at full scale. Completed deliveries, audio fidelity against hardware, and game-specific enhancements still need validation. [Runtime bring-up](docs/startup.md)
