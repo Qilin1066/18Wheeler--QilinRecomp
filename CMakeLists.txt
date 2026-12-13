@@ -222,11 +222,14 @@ if(QILIN_HOST)
     target_compile_definitions(dreamcast_hw PRIVATE QILIN_ASPECT_NOTE="Races are drawn wider for wider screens, and the HUD and menus keep their 4:3 shape.")
 
     # The sound chip's registers, DMA and mixer with the sound CPU's side (shinobi/src/sound_cpu.cpp),
-    # a stand-in for the lifted driver.
+    # a stand-in for the lifted driver. The fixture supplies its own clock,
+    # Maple and video entry points, so link only the hardware it exercises.
     add_executable(dreamcast_aica_test shinobi/tests/aica_test.cpp shinobi/src/sound_cpu.cpp recomp/runtime/bus.cpp
-        recomp/runtime/dispatch.cpp recomp/runtime/system.cpp)
-    target_include_directories(dreamcast_aica_test PRIVATE shinobi/src)
-    target_link_libraries(dreamcast_aica_test PRIVATE dreamcast_hw qilin_platform qilin_warnings Threads::Threads)
+        recomp/runtime/dispatch.cpp recomp/runtime/system.cpp dreamcast/src/aica.cpp dreamcast/src/sound.cpp
+        dreamcast/src/sh4.cpp dreamcast/src/pvr.cpp dreamcast/src/ta.cpp)
+    target_include_directories(dreamcast_aica_test PRIVATE shinobi/src dreamcast/src)
+    target_link_libraries(dreamcast_aica_test PRIVATE qilin_runtime qilin_disc qilin_host_wheeler
+        qilin_platform qilin_warnings Threads::Threads)
     add_test(NAME dreamcast_aica_test COMMAND dreamcast_aica_test)
     # Extra environment for the tests that draw (VAR=value;...). CI's sanitizer run preloads the
     # Vulkan driver, so the loader's dlclose at vkDestroyInstance doesn't unmap it before the leak

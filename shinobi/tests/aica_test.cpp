@@ -469,21 +469,13 @@ uint64_t guest_ns() { return guest_time; }
 void interrupt_pending() { ++interrupts; }
 }
 
-namespace dreamcast::maple { void start() { std::abort(); } }
+namespace dreamcast::maple {
+void start() { std::abort(); }
+void clear_hardware_trigger() { std::abort(); }
+}
 namespace dreamcast::video { void render() { std::abort(); } }
 
 namespace dreamcast::game {
-// The sound fixture runs without a title or a video scene.
-void set_console(unsigned, bool) {}
-void on_sound_mode(void (*)(bool)) {}
-float widening() { return 1.0f; }
-void widen_to(float) {}
-bool movie_playing() { return false; }
-bool menu_scene() { return false; }
-bool frame_rate_choice() { return false; }
-void set_frame_rate(unsigned, double) {}
-hud::Viewports hud_viewports(const ta::Scene&) { return {}; }
-
 void timer_interrupt(qilin::rt::Context&, uint32_t event) {
     expect(event == 0x400, "unexpected TMU interrupt");
     ++tmu_interrupts;
