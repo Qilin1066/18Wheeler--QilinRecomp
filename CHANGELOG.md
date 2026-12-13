@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-13
+
 ### Changed
 
 - **The game no longer keeps a core busy waiting for each picture** (docs/startup.md, "Waiting"): its wait loop at `0x8C174CDA` is listed in the known-build table (`KnownBuild::idle`, as Metropolis Street Racer's is), so the game's thread sleeps until the next interrupt instead of going round about 540,000 times a picture. The Arcade smoke run (85 s): the game thread's CPU 83.8 s to 12.3 s, the process's 172.5 s to 100.6 s, the same pictures. The loop gives up after 0x100000 rounds, about twice what this PC went round, so a host twice as fast would have run into it.
