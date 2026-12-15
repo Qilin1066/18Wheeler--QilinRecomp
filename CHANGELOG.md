@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.1.6] - 2026-12-15
+## [0.1.7] - 2026-12-15
 
 - Include the runtime and player-kit fixes integrated on main since the last release candidate.
 
