@@ -28,7 +28,10 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 final class DeviceBuild {
-    private static final String TRIPLE = "aarch64-linux-android";
+    // The CPU the app's libraries were installed for: ARM64 on a phone, x86_64 in CI's emulator
+    // (the self-test APK). Everything the build compiles and links is for that CPU.
+    private static final boolean X86_64 = System.getProperty("os.arch", "").contains("x86_64");
+    private static final String TRIPLE = X86_64 ? "x86_64-linux-android" : "aarch64-linux-android";
     private static final String PLATFORM = TRIPLE + "33";
 
     private DeviceBuild() {}
@@ -313,9 +316,10 @@ final class DeviceBuild {
         Path abiLib = kit.resolve("sysroot/usr/lib").resolve(TRIPLE);
         Path apiLib = abiLib.resolve("33");
         Path output = stage.resolve("libmain.so");
-        List<String> link = new ArrayList<>(List.of(clang, "ld.lld", "-m", "aarch64linux", "-shared",
-            "--no-undefined", "--eh-frame-hdr", "--fix-cortex-a53-843419",
-            "-z", "now", "-z", "relro", "-z", "max-page-size=16384", "-soname", "libmain.so",
+        List<String> link = new ArrayList<>(List.of(clang, "ld.lld", "-m", X86_64 ? "elf_x86_64" : "aarch64linux",
+            "-shared", "--no-undefined", "--eh-frame-hdr"));
+        if (!X86_64) link.add("--fix-cortex-a53-843419");
+        link.addAll(List.of("-z", "now", "-z", "relro", "-z", "max-page-size=16384", "-soname", "libmain.so",
             "-o", output.toString(), apiLib.resolve("crtbegin_so.o").toString()));
         link.addAll(objects);
         link.addAll(List.of("--whole-archive", kit.resolve("runtime.a").toString(),

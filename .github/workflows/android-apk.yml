@@ -21,6 +21,7 @@ env:
   NDK_VERSION: 29.0.14206865
   ZIG_VERSION: "0.17.1"
   ZIG_AARCH64_SHA256: a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
+  ZIG_X86_64_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a   # the self-test APK's, for the x86_64 emulator
   ZSTD_LICENSE_SHA256: 7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8
 
 jobs:
@@ -48,11 +49,19 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -y -q ninja-build
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" 'platforms;android-35' 'build-tools;35.0.0' > /dev/null
           echo "ANDROID_NDK=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-          name="zig-aarch64-linux-$ZIG_VERSION"
-          curl -sSfL --retry 3 --retry-all-errors -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
-          echo "$ZIG_AARCH64_SHA256  zig.tar.xz" | sha256sum -c
-          mkdir -p ../device-zig && tar xJf zig.tar.xz -C ../device-zig
-          echo "DEVICE_ZIG=$(cd ../device-zig/$name && pwd)/zig" >> "$GITHUB_ENV"
+          mkdir -p ../device-zig
+          for arch in aarch64 x86_64; do
+            name="zig-$arch-linux-$ZIG_VERSION"
+            curl -sSfL --retry 3 --retry-all-errors -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
+            if [ $arch = aarch64 ]; then sum=$ZIG_AARCH64_SHA256; else sum=$ZIG_X86_64_SHA256; fi
+            echo "$sum  zig.tar.xz" | sha256sum -c
+            tar xJf zig.tar.xz -C ../device-zig && rm zig.tar.xz
+          done
+          echo "DEVICE_ZIG=$(cd ../device-zig/zig-aarch64-linux-$ZIG_VERSION && pwd)/zig" >> "$GITHUB_ENV"
+          echo "DEVICE_ZIG_X86_64=$(cd ../device-zig/zig-x86_64-linux-$ZIG_VERSION && pwd)/zig" >> "$GITHUB_ENV"
+          # The two Android builds need more room than the system disk has.
+          sudo mkdir -p /mnt/build-android && sudo chown "$USER" /mnt/build-android
+          echo "QILIN_ANDROID_BUILD=/mnt/build-android" >> "$GITHUB_ENV"
           curl -sSfL --retry 3 --retry-all-errors -o ../zstd-LICENSE https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE
           echo "$ZSTD_LICENSE_SHA256  ../zstd-LICENSE" | sha256sum -c
           echo "ZSTD_LICENSE=$(cd .. && pwd)/zstd-LICENSE" >> "$GITHUB_ENV"

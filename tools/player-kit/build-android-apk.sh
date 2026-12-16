@@ -6,14 +6,17 @@
 #
 #   build-android-apk.sh <version> <output folder>
 #
-# Writes <PACKAGE>-<version>-android.apk (release, signed when QILIN_KEYSTORE
-# is set) and <PACKAGE>-<version>-android-selftest.apk (debug: CI's emulator
-# check, LauncherActivity's qilin.selftest extra) to the output folder.
+# Writes <PACKAGE>-<version>-android.apk (ARM64, release, signed when
+# QILIN_KEYSTORE is set) and <PACKAGE>-<version>-android-selftest.apk (x86_64,
+# debug: CI's emulator check, LauncherActivity's qilin.selftest extra, which
+# runs without ARM translation; under it zig's static compiler doesn't start)
+# to the output folder.
 #
 # Environment:
 #   ANDROID_HOME   the Android SDK, with build-tools 35.0.0 and platform 35
 #   ANDROID_NDK    NDK r29 (29.0.14206865), the one the runtime is built with
 #   DEVICE_ZIG     zig 0.17.1's executable for aarch64 Linux (checked by package-android.py)
+#   DEVICE_ZIG_X86_64  the same for x86_64 Linux, for the self-test APK
 #   ZSTD_LICENSE   zstd v1.5.7's LICENSE file (for LICENSES/libchdr)
 #   QILIN_KEYSTORE, QILIN_KEYSTORE_PASSWORD, QILIN_KEY_ALIAS, QILIN_KEY_PASSWORD
 #                  the release key (app/build.gradle); unset, the release APK is unsigned
@@ -22,7 +25,7 @@ set -euo pipefail
 version=$1; out=$(mkdir -p "$2" && cd "$2" && pwd)
 root=$(cd "$(dirname "$0")/../.." && pwd)
 here=$root/tools/player-kit
-build=${QILIN_ANDROID_BUILD:-$root/build-android}
+builds=${QILIN_ANDROID_BUILD:-$root/build-android}
 
 # This project's part: the archive of the runtime and the programs the APK carries.
 game=wheeler
@@ -35,29 +38,37 @@ case $version in
        code=$(( major * 1000000 + minor * 1000 + ${patch:-0} )) ;;
 esac
 
-cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
-    -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
-    -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON
-# shellcheck disable=SC2086
-cmake --build "$build" --target $kit_targets --parallel "$(nproc)"
-
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-add_licences "$stage/licences" "$build" "$root"
-python3 "$here/package-android.py" "$build" --sdl "$build/_deps/sdl3-src" --licenses "$stage/licences" \
-    --ndk "$ANDROID_NDK" --device-zig "$DEVICE_ZIG" --output "$stage/project"
-project=$stage/project
-cp "$build/_deps/sdl3-src/android-project/gradlew" "$project/"
-chmod +x "$project/gradlew"
-(cd "$project" && ./gradlew --no-daemon --max-workers 2 -PqilinVersion="$version" -PqilinVersionCode="$code" \
-    -PqilinNdk="$ANDROID_NDK" assembleRelease assembleDebug)
 
-apks=$project/app/build/outputs/apk
+# The Android project for one ABI, built with gradle's tasks: build_apk <abi> <zig> <tasks...>
+build_apk() {
+    abi=$1; zig=$2; shift 2
+    build=$builds/$abi
+    cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+        -DANDROID_ABI="$abi" -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
+        -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON
+    # shellcheck disable=SC2086
+    cmake --build "$build" --target $kit_targets --parallel "$(nproc)"
+    rm -rf "$stage/licences-$abi"
+    add_licences "$stage/licences-$abi" "$build" "$root"
+    project=$stage/project-$abi
+    python3 "$here/package-android.py" "$build" --sdl "$build/_deps/sdl3-src" --licenses "$stage/licences-$abi" \
+        --ndk "$ANDROID_NDK" --device-zig "$zig" --abi "$abi" --output "$project"
+    cp "$build/_deps/sdl3-src/android-project/gradlew" "$project/"
+    chmod +x "$project/gradlew"
+    (cd "$project" && ./gradlew --no-daemon --max-workers 2 -PqilinVersion="$version" -PqilinVersionCode="$code" \
+        -PqilinNdk="$ANDROID_NDK" -PqilinAbi="$abi" "$@")
+}
+
+build_apk arm64-v8a "$DEVICE_ZIG" assembleRelease
+apks=$stage/project-arm64-v8a/app/build/outputs/apk
 release=$apks/release/app-release.apk
 [ -f "$release" ] || release=$apks/release/app-release-unsigned.apk
 cp "$release" "$out/$PACKAGE-$version-android.apk"
-cp "$apks/debug/app-debug.apk" "$out/$PACKAGE-$version-android-selftest.apk"
+build_apk x86_64 "$DEVICE_ZIG_X86_64" assembleDebug
+cp "$stage/project-x86_64/app/build/outputs/apk/debug/app-debug.apk" "$out/$PACKAGE-$version-android-selftest.apk"
 "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$out/$PACKAGE-$version-android.apk"
 if [ -n "${QILIN_KEYSTORE:-}" ]; then
     "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$out/$PACKAGE-$version-android.apk"

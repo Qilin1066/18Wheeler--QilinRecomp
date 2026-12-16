@@ -8,22 +8,30 @@ import tempfile
 import zipfile
 
 
-ZIG_ARM64_SHA256 = "e7eef14c4b674845fa65bbd6ad0dbf82037f6cb4364db7973ed23579a5fc26c0"
+# Each ABI: zig 0.17.1's executable for that CPU's Linux (unmodified), clang's names for it.
+# x86_64 is the emulator's: CI's self-test APK, which runs without ARM translation.
+ABIS = {
+    "arm64-v8a": {"zig": "e7eef14c4b674845fa65bbd6ad0dbf82037f6cb4364db7973ed23579a5fc26c0",
+                  "triple": "aarch64-linux-android", "clang_arch": "aarch64"},
+    "x86_64": {"zig": "58959f01285c05a74276f09327b551d42ed6006bf325a78dc661a024e314987b",
+               "triple": "x86_64-linux-android", "clang_arch": "x86_64"},
+}
 
 
-def package_device_builder(kit, build, compiler, ndk):
+def package_device_builder(kit, build, compiler, ndk, abi="arm64-v8a"):
+    spec = ABIS[abi]
     with compiler.open("rb") as source:
-        if hashlib.file_digest(source, "sha256").hexdigest() != ZIG_ARM64_SHA256:
-            raise ValueError("Use the unmodified Zig 0.17.1 Linux AArch64 executable.")
+        if hashlib.file_digest(source, "sha256").hexdigest() != spec["zig"]:
+            raise ValueError(f"Use the unmodified Zig 0.17.1 Linux executable for {abi}.")
     if "Pkg.Revision = 29.0.14206865" not in (ndk / "source.properties").read_text():
         raise ValueError("The device builder requires the Android NDK r29 used for the game runtime.")
     prebuilt, = (ndk / "toolchains/llvm/prebuilt").iterdir()
     sysroot = prebuilt / "sysroot"
     clang = prebuilt / "lib/clang/21"
-    triple = "aarch64-linux-android"
+    triple = spec["triple"]
     lib = sysroot / "usr/lib" / triple
     builder = kit / "device-builder"
-    native = builder / "jniLibs/arm64-v8a"
+    native = builder / "jniLibs" / abi
     native.mkdir(parents=True)
     shutil.copy2(compiler, native / "libqilin_clang.so")
     shutil.copy2(build / "qilin", native / "libqilin_lift.so")
@@ -41,9 +49,9 @@ def package_device_builder(kit, build, compiler, ndk):
                 if path.is_file():
                     archive.write(path, prefix + "/" + path.relative_to(source).as_posix())
         archive.write(build / "kit/wheeler/libwheeler_kit.a", "runtime.a")
-        archive.write(clang / "lib/linux/libclang_rt.builtins-aarch64-android.a", "builtins.a")
+        archive.write(clang / f"lib/linux/libclang_rt.builtins-{spec['clang_arch']}-android.a", "builtins.a")
         prefix = f"sysroot/usr/lib/{triple}"
-        archive.write(clang / "lib/linux/aarch64/libunwind.a", f"{prefix}/libunwind.a")
+        archive.write(clang / f"lib/linux/{spec['clang_arch']}/libunwind.a", f"{prefix}/libunwind.a")
         for name in ("libc++_static.a", "libc++abi.a"):
             archive.write(lib / name, f"{prefix}/{name}")
         for name in ("crtbegin_so.o", "crtend_so.o", "libandroid.so", "liblog.so",
@@ -58,6 +66,7 @@ def main():
     parser.add_argument("--licenses", type=Path, required=True)
     parser.add_argument("--ndk", type=Path, required=True)
     parser.add_argument("--device-zig", type=Path, required=True)
+    parser.add_argument("--abi", choices=sorted(ABIS), default="arm64-v8a")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
@@ -80,7 +89,7 @@ def main():
             "zipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n", encoding="utf-8")
         shutil.copytree(args.licenses, kit / "LICENSES")
         shutil.copy2(root / "LICENSE", kit / "LICENSE.txt")
-        package_device_builder(kit, args.build, args.device_zig, args.ndk)
+        package_device_builder(kit, args.build, args.device_zig, args.ndk, args.abi)
         kit.rename(args.output)
     print(args.output)
 

@@ -77,7 +77,8 @@ public final class LauncherActivity extends Activity {
         scroll.addView(view); setContentView(scroll);
         update();
         // CI's check of the toolchain in an emulator (a debug APK only): see DeviceBuild.selfTest.
-        if (BuildConfig.DEBUG && getIntent().getBooleanExtra("qilin.selftest", false)) selfTest();
+        // Once per launch: not again when the activity is recreated (a rotation, say).
+        if (BuildConfig.DEBUG && state == null && getIntent().getBooleanExtra("qilin.selftest", false)) selfTest();
     }
     private void selfTest() {
         copying = true; update();
