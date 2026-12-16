@@ -407,10 +407,21 @@ target_link_libraries(qilin_tests PRIVATE qilin_core qilin_runtime qilin_platfor
 target_include_directories(qilin_tests PRIVATE dreamcast/src wheeler/src)  # wheeler/src: the game's own tests (game_tests.inc)
 qilin_tool(qilin_tests)
 # The console's own hardware, alone (shinobi/tests/port_test.cpp): the real-time clock's and on-chip registers.
-add_executable(shinobi_port_test shinobi/tests/port_test.cpp recomp/runtime/dispatch.cpp recomp/runtime/system.cpp recomp/runtime/bus.cpp)
+# (dreamcast/src/clock.cpp: the clock rtc.cpp reads, which dreamcast_hw holds only with QILIN_HOST, as qilin_tests does.)
+add_executable(shinobi_port_test shinobi/tests/port_test.cpp dreamcast/src/clock.cpp recomp/runtime/dispatch.cpp recomp/runtime/system.cpp
+    recomp/runtime/bus.cpp)
+target_include_directories(shinobi_port_test PRIVATE dreamcast/src)
 target_link_libraries(shinobi_port_test PRIVATE qilin_runtime qilin_platform shinobi_hw qilin_warnings)
 add_test(NAME shinobi_port_test COMMAND shinobi_port_test)
 add_test(NAME qilin_tests COMMAND qilin_tests)
+# 18 Wheeler's side of the Dreamcast layer (wheeler/src/game.cpp) alone, over guest memory: the
+# race camera's widening, the cab's HUD placement, the interrupt entry's check and the known
+# build's entries (wheeler/tests/game_test.cpp). No host layer, no lifted code, no disc.
+add_executable(wheeler_game_test wheeler/tests/game_test.cpp wheeler/src/game.cpp recomp/runtime/dispatch.cpp
+    recomp/runtime/system.cpp recomp/runtime/bus.cpp)
+target_include_directories(wheeler_game_test PRIVATE dreamcast/src shinobi/src)
+target_link_libraries(wheeler_game_test PRIVATE qilin_runtime qilin_platform qilin_disc qilin_warnings Threads::Threads)
+add_test(NAME wheeler_game_test COMMAND wheeler_game_test)
 
 # Lifted code, run, with no game files: small SH-4 and ARM programs written for the purpose
 # (recomp/tests/lift_programs.hpp) are lifted by this build's qilin at build time, compiled as

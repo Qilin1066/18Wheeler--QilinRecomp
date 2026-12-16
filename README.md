@@ -8,7 +8,7 @@ In F1, tick **Original** to compare the original picture with your current displ
 
 The European GD-ROM boots on Windows and enters the opening Key West race. Testing has covered the race timeout, Continue retry, and the game's VMU Save and Load commands. The Key West audio capture no longer clips at full scale. Completed deliveries, audio fidelity against hardware, and game-specific enhancements still need validation. [Runtime bring-up](docs/startup.md)
 
-The shared renderer provides resolution scaling, MSAA, SMAA, FSR 1, anisotropic filtering, texture packs and CRT filters. The shared menu opens with F1, Esc or Back + Start. The port keeps the original aspect ratio and frame cadence while camera and timing hooks are being verified.
+The shared renderer provides resolution scaling, MSAA, SMAA, FSR 1, anisotropic filtering, texture packs and CRT filters. The shared menu opens with F1, Esc or Back + Start. On a wider screen, races are drawn wider rather than stretched (F1's aspect ratio; [Widescreen](docs/startup.md#widescreen)): in the cab view the HUD's corner pieces move out to the screen's corners, and the menus keep their 4:3 shape. The game runs at its original frame rate.
 
 The CI and player-kit scripts target Windows x64, Linux x64 and ARM64, macOS Intel and Apple silicon, and an iOS kit built from macOS.
 
@@ -42,7 +42,7 @@ cmake --build build-game --config Release --parallel 2 --target wheeler
 build-game/wheeler "/path/to/disc.cue"
 ```
 
-With Visual Studio, the executables are `build/Release/qilin.exe` and `build-game/Release/wheeler.exe`. Use `QILIN_HEADLESS=1` to trace startup without a window. `-DQILIN_BRINGUP=ON` records the guest instruction at each tracked memory access for stop reports. The Windows runtime writes `wheeler.log` under `%LOCALAPPDATA%\qilin\wheeler`.
+With Visual Studio, the executables are `build/Release/qilin.exe` and `build-game/Release/wheeler.exe`. Use `QILIN_HEADLESS=1` to trace startup without a window. `-DQILIN_BRINGUP=ON` records the guest instruction at each tracked memory access for stop reports. The game writes `wheeler.log` in its data folder (`%LOCALAPPDATA%\qilin\wheeler`, `~/Library/Application Support/qilin/wheeler` or `$XDG_DATA_HOME/qilin/wheeler`) and keeps the run before as `wheeler.old.log`: attach both when reporting a problem.
 
 Other CMake options: `-DQILIN_SANITIZE=address,undefined` (GCC and Clang) builds everything with those sanitizers, as CI's `linux-x64-asan-ubsan` job does; `-DQILIN_HOST=OFF` leaves out SDL3, Vulkan and the game (CI's ThreadSanitizer job builds `dreamcast_clock_test` so); `-DQILIN_PLAYER_KIT=ON` builds the downloads' `libwheeler_kit.a` and `build-flags.txt` (`tools/player-kit`); `-DQILIN_WATCH=ON` (with `QILIN_GEN_DIR` and `QILIN_BRINGUP`) enables the `QILIN_WATCH` switch below.
 
@@ -70,7 +70,7 @@ The headless runtime also accepts these options directly.
 | `QILIN_WAV` | `mix.wav` | Record the stereo mix as 44.1 kHz, 16-bit PCM. |
 | `QILIN_SCREEN` | `640x480` | The headless screen's size, 64 to 8192 each way (1280x960 if not set). Ignored with a window. |
 | `QILIN_SCALE` | `1` | Host pixels per Dreamcast pixel, 1 to 8, over the settings file's `scale`. |
-| `QILIN_SAVE_DIR` | `D:\scratch\profile` | The data folder (settings, VMU and flash images, log) in place of `%LOCALAPPDATA%\qilin\wheeler`, `~/Library/Application Support/qilin/wheeler` or `$XDG_DATA_HOME/qilin/wheeler`. |
+| `QILIN_SAVE_DIR` | `D:\scratch\profile` | The data folder (settings, VMU and flash images, log) in place of `%LOCALAPPDATA%\qilin\wheeler`, `~/Library/Application Support/qilin/wheeler` or `$XDG_DATA_HOME/qilin/wheeler`. `WHEELER_SAVE_DIR`, when set, is used before it. |
 
 Development switches, read at start-up. Those marked *set* are on when the variable is set to anything; the others are on when it is set and does not start with `0`.
 
