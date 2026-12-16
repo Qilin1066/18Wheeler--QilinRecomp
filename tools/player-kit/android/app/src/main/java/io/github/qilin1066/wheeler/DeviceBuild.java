@@ -343,6 +343,9 @@ final class DeviceBuild {
                 Path program = job.stage.resolve("program.bin");
                 // mov #0,r0 ; rts ; nop ; nop
                 Files.write(program, new byte[] { 0x00, (byte) 0xE0, 0x0B, 0x00, 0x09, 0x00, 0x09, 0x00 });
+                // The compiler on its own first, from this app's process (Android's system call
+                // filter applies to it, not to a debugging shell's).
+                run(context, job.stage, "Self-test compiler version", List.of(tool(context, "qilin_clang").getPath(), "version"));
                 Path generated = Files.createDirectory(job.stage.resolve("generated"));
                 String qilin = tool(context, "qilin_lift").getPath();
                 run(context, job.stage, "Self-test recompiler", List.of(qilin, "lift", program.toString(),

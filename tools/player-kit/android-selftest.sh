@@ -29,6 +29,8 @@ for args in "version" "clang --version" "clang -### -c -x c++ /dev/null -o /dev/
     echo "--- zig $args"
     adb shell run-as "$pkg" sh -c "'cd files && HOME=\$PWD ZIG_GLOBAL_CACHE_DIR=\$PWD/zig-cache $lib/libqilin_clang.so $args; echo exit \$?'" 2>&1 | tail -25 || true
 done
+echo "--- kernel: seccomp (the system call Android's app filter refused)"
+adb root > /dev/null 2>&1 && sleep 5 && adb wait-for-device && adb shell dmesg | grep -aiE "type=1326|seccomp|audit.*syscall" | tail -20 || echo "(no root)"
 echo "--- logcat"
 adb logcat -d | grep -aiE "seccomp|SIGSYS|disallowed|syscall|F DEBUG|F libc|type=1326" | tail -60 || true
 echo "::endgroup::"
