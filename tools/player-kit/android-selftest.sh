@@ -1,12 +1,14 @@
 #!/bin/bash
 # Runs the APK's on-device toolchain check (DeviceBuild.selfTest) on the
-# connected device or emulator and fails unless it passes.
+# connected device or emulator and fails unless it passes; on a failure, shows
+# what the system logged and how the bundled compiler runs by hand.
 #   android-selftest.sh <the -android-selftest.apk>
 set -euo pipefail
 adb install -r "$1"
 pkg=$(adb shell pm list packages | tr -d '\r' | sed -n 's/^package://p' | grep '\.device$' | head -1)
 activity=$(adb shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "$pkg" | tr -d '\r' | tail -1)
 echo "Self-test of $pkg ($activity)"
+adb logcat -c || true
 adb shell am start -n "$activity" --ez qilin.selftest true
 log=
 for _ in $(seq 1 360); do
@@ -15,4 +17,18 @@ for _ in $(seq 1 360); do
     grep -q 'SELFTEST ' <<< "$log" && break
 done
 echo "$log"
-grep -q 'SELFTEST OK' <<< "$log"
+grep -q 'SELFTEST OK' <<< "$log" && exit 0
+
+echo "::group::Diagnostics"
+lib=$(dirname "$(adb shell pm path "$pkg" | tr -d '\r' | sed -n 's/^package://p' | head -1)")/lib/arm64
+adb shell getprop ro.product.cpu.abilist
+adb shell getprop ro.dalvik.vm.native.bridge
+adb shell run-as "$pkg" ls -l "$lib" || true
+for args in "version" "clang --version" "clang -### --target=aarch64-linux-android33 -c -x c++ /dev/null -o /dev/null"; do
+    echo "--- zig $args"
+    adb shell run-as "$pkg" sh -c "'cd files && HOME=\$PWD ZIG_GLOBAL_CACHE_DIR=\$PWD/zig-cache $lib/libqilin_clang.so $args; echo exit \$?'" 2>&1 | tail -25 || true
+done
+echo "--- logcat"
+adb logcat -d | grep -iE "DEBUG|crash|signal|SIGSEGV|fault|ndk_translation|libqilin|tombstone|F libc" | tail -80 || true
+echo "::endgroup::"
+exit 1

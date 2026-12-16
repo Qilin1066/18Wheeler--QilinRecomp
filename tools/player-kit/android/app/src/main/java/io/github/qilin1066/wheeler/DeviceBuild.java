@@ -119,6 +119,11 @@ final class DeviceBuild {
         ProcessBuilder process = new ProcessBuilder(args);
         process.directory(directory.toFile());
         process.environment().put("TMPDIR", directory.toString());
+        // An app has no home folder; zig's compiler wants one, and its caches, somewhere it can write.
+        String home = context.getFilesDir().getPath();
+        process.environment().put("HOME", home);
+        process.environment().put("ZIG_GLOBAL_CACHE_DIR", home + "/zig-cache");
+        process.environment().put("ZIG_LOCAL_CACHE_DIR", home + "/zig-cache");
         process.redirectErrorStream(true);
         process.redirectOutput(ProcessBuilder.Redirect.appendTo(log(context)));
         Files.write(log(context).toPath(), ("\n" + stage + "\n").getBytes(StandardCharsets.UTF_8),
