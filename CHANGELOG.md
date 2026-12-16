@@ -2,11 +2,18 @@
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-16
+
 - A disc whose `1ST_READ.BIN` isn't the one the game was built from now names the disc the build needs (18 Wheeler: American Pro Trucker (Europe), MK-5106450 V1.700) and says what to do, where it gave two hashes.
 - The log says what was started: the path, a disc image or an extracted folder, and the sizes of `1ST_READ.BIN` and `IP.BIN`. An extracted folder without `IP.BIN` stops with a message saying what the file is, and a disc image's reader error names its path once, not twice.
 - New test `wheeler_game_test` (`wheeler/tests/game_test.cpp`): the race camera's widening (`game::widen_to`, `game::widening`), the cab view's HUD placement, the interrupt entry's check and the known build's entries, over guest memory with no disc.
 - The smoke runner (`tools/check/run_smoke.ps1`) clears `WHEELER_SAVE_DIR`, which the game takes before the runner's `QILIN_SAVE_DIR` (a run used and wrote that folder's settings and saves), and a failed run shows the last lines of its stderr.
 - README: widescreen is described as it is (races drawn wider, the cab HUD at the corners), the log's folder on every system and `wheeler.old.log`, and `WHEELER_SAVE_DIR`'s precedence; docs/startup.md describes the cab HUD's placement.
+- The build's version and platform are now the first line of every log and crash report.
+- The settings menu now takes controller and keyboard input every time it is opened, not only the first time.
+- Quitting no longer frees the disc while the sound and interrupt threads are still reading it, which could crash the game on the way out.
+- On iPad and iPhone, a file in Documents that can't be read no longer hides the disc images listed after it.
+- A disc folder holding an entry that can't be read no longer stops the game with an unhandled error.
 
 ## [0.1.9] - 2026-12-15
 
