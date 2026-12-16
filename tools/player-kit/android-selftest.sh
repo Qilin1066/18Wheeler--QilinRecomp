@@ -20,15 +20,16 @@ echo "$log"
 grep -q 'SELFTEST OK' <<< "$log" && exit 0
 
 echo "::group::Diagnostics"
-lib=$(dirname "$(adb shell pm path "$pkg" | tr -d '\r' | sed -n 's/^package://p' | head -1)")/lib/arm64
+apk_dir=$(dirname "$(adb shell pm path "$pkg" | tr -d '\r' | sed -n 's/^package://p' | head -1)")
+lib=$(adb shell ls -d "$apk_dir"/lib/* | tr -d '\r' | head -1)
 adb shell getprop ro.product.cpu.abilist
 adb shell getprop ro.dalvik.vm.native.bridge
 adb shell run-as "$pkg" ls -l "$lib" || true
-for args in "version" "clang --version" "clang -### --target=aarch64-linux-android33 -c -x c++ /dev/null -o /dev/null"; do
+for args in "version" "clang --version" "clang -### -c -x c++ /dev/null -o /dev/null"; do
     echo "--- zig $args"
     adb shell run-as "$pkg" sh -c "'cd files && HOME=\$PWD ZIG_GLOBAL_CACHE_DIR=\$PWD/zig-cache $lib/libqilin_clang.so $args; echo exit \$?'" 2>&1 | tail -25 || true
 done
 echo "--- logcat"
-adb logcat -d | grep -iE "DEBUG|crash|signal|SIGSEGV|fault|ndk_translation|libqilin|tombstone|F libc" | tail -80 || true
+adb logcat -d | grep -aiE "seccomp|SIGSYS|disallowed|syscall|F DEBUG|F libc|type=1326" | tail -60 || true
 echo "::endgroup::"
 exit 1
