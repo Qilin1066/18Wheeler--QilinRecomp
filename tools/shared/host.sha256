@@ -1,7 +1,7 @@
 # host: the shared files' SHA-256 (LF line ends). Written by tools/shared/sync.py --record in the group's master.
 e68b996ab4c333e667b1fa04b8f36cf45189ae5dddd900af22805d39b4f5d071  docs/shared-code.md
 2dfc5cedf432e409a572d52c368c496ddb2dbc3fda792cca5f77d0432b3efd5b  host/THIRD_PARTY.md
-4a04f82a0a40441e41eb1bc45df624b4c098eb36d964a3ad4522bd1509cce5a4  host/host.cmake
+05cbf8e56506a98e538cd12f750e10fd1cc75b23b929afa753b41d9ec5e48c2c  host/host.cmake
 913fd5d362ac6bd465caf680bf4020bdca3abcfce632bd27e8e38dbe56aba1da  host/include/qilin/host/analog.hpp
 3fa4d714ae60cf8e6e477c90ff31b324b8e0a12bd9d628cbc284727905e73efb  host/include/qilin/host/audio.hpp
 91221e4732efccb4659d8edce222345b23e7a46e736a0177012c3039b0f38f34  host/include/qilin/host/audio_pacer.hpp

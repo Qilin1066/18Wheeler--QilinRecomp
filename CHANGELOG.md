@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Android: every release now has an APK (`-android.apk`) that builds the game on the phone from your own disc, with no PC needed. It's signed with the same key every release, so updates install over it; the earlier preview APK must be uninstalled first. The game is now linked without OpenGL ES (it draws with Vulkan), which the phone's build was missing and couldn't finish without. You can choose a CHD file, or a folder holding a GDI or CUE sheet and its track files. CI builds the APK and runs its on-device toolchain in an Android emulator before each release.
+- Fixed a crash in play ("a jump or call to an address with no function", at 8C057D88 calling 0C0A44C0): the recompiler now finds functions that follow nop padding after data, reached only through a table of pointers. 311 functions the build was missing are now included, among them 0x8C0A44C0 and 0x8C0A4560. Metropolis Street Racer's analysis is unchanged.
+
 ## [0.1.10] - 2026-12-16
 
 - A disc whose `1ST_READ.BIN` isn't the one the game was built from now names the disc the build needs (18 Wheeler: American Pro Trucker (Europe), MK-5106450 V1.700) and says what to do, where it gave two hashes.
