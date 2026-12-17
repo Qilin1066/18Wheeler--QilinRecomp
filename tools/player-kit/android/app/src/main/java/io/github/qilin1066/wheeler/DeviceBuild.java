@@ -119,6 +119,14 @@ final class DeviceBuild {
 
     static void run(Context context, Path directory, String stage, List<String> args)
             throws IOException, InterruptedException {
+        // The self-test APK runs each program under its tracer (selftest-trace.c): a call the system
+        // call filter refuses is named in the log.
+        File tracer = tool(context, "qilin_trace");
+        if (BuildConfig.DEBUG && tracer.exists()) {
+            List<String> traced = new ArrayList<>(args);
+            traced.add(0, tracer.getPath());
+            args = traced;
+        }
         ProcessBuilder process = new ProcessBuilder(args);
         process.directory(directory.toFile());
         process.environment().put("TMPDIR", directory.toString());

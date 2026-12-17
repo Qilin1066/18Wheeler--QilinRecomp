@@ -56,6 +56,10 @@ build_apk() {
     project=$stage/project-$abi
     python3 "$here/package-android.py" "$build" --sdl "$build/_deps/sdl3-src" --licenses "$stage/licences-$abi" \
         --ndk "$ANDROID_NDK" --device-zig "$zig" --abi "$abi" --output "$project"
+    if [ "$abi" = x86_64 ]; then  # the self-test APK: its tracer, for a program the system call filter stops
+        "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android33-clang" -O2 -Wall -Werror \
+            "$here/android/selftest-trace.c" -o "$(find "$project" -type d -path "*jniLibs/x86_64")/libqilin_trace.so"
+    fi
     cp "$build/_deps/sdl3-src/android-project/gradlew" "$project/"
     chmod +x "$project/gradlew"
     (cd "$project" && ./gradlew --no-daemon --max-workers 2 -PqilinVersion="$version" -PqilinVersionCode="$code" \
