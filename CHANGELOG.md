@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-17
+
 - Another region's or version's disc of the game (its bootstrap names 18 Wheeler) is now taken by the launcher: `qilin identify` answers it as "a release of the game this port hasn't been checked with, so it is built unchecked" (exit 0, `"checked": false`) with its title, product, version, `1ST_READ.BIN`'s and IP.BIN's SHA-256 and where to report it, instead of refusing it; the download's steps (desktop and Android) pass `--unchecked` to `qilin lift` and `qilin armlift`, which the European build ignores. Its saves go to the same memory card as the European disc's. README "Your disc" has a new "Other versions" paragraph.
 - Tests no longer fail only because other builds are loading the computer: the sound output test waits for SDL's dummy device to ask for samples (up to 30 s after the old minimum) instead of judging after a fixed 300 ms or 0.3-0.6 s of puts; shinobi_aica_test gives the sound CPU's thread 30 s rather than 2 s to leave reset.
 - Another region's or version's disc can be tried unchecked: `qilin lift --unchecked` (and `qilin armlift --unchecked`, which finds the European disc's sound driver by its bytes in another program) lifts a boot program the port doesn't know with the control flow the recompiler finds on its own, and the game then stops at the first indirect jump or call it couldn't follow, with the disc's title, product number, version and hashes to report. The build-specific places the port's own parts use (the console settings, the widescreen, the console's region) are now a row per build beside its known build (`wheeler/recomp/game_places.hpp`); the European disc's lift is byte-identical.
