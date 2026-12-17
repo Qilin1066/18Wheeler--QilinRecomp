@@ -30,6 +30,11 @@ def package_device_builder(kit, build, compiler, ndk, abi="arm64-v8a"):
     clang = prebuilt / "lib/clang/21"
     triple = spec["triple"]
     lib = sysroot / "usr/lib" / triple
+    # The compiler's own headers (its intrinsics), from zig's release beside the executable:
+    # the NDK's are its clang 21's, and zig's clang 22 doesn't have some builtins they use.
+    headers = compiler.parent / "lib/include"
+    if not (headers / "arm_neon.h").is_file():
+        raise ValueError(f"Zig's lib/include folder is missing beside {compiler}: use its whole release.")
     builder = kit / "device-builder"
     native = builder / "jniLibs" / abi
     native.mkdir(parents=True)
@@ -43,7 +48,7 @@ def package_device_builder(kit, build, compiler, ndk, abi="arm64-v8a"):
     shutil.copy2(ndk / "NOTICE.toolchain", assets / "licenses/NDK.txt")
     with zipfile.ZipFile(assets / "device-kit.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for source, prefix in ((kit / "include", "include"),
-                               (clang / "include", "clang/include"),
+                               (headers, "clang/include"),
                                (sysroot / "usr/include", "sysroot/usr/include")):
             for path in sorted(source.rglob("*")):
                 if path.is_file():
