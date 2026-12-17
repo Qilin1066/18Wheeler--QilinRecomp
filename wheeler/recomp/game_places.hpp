@@ -1,0 +1,33 @@
+// Where a known build of 18 Wheeler keeps what the port's own parts work on: the console
+// settings' natives and the places the widescreen reads and changes (wheeler/src/game.cpp). One
+// row a build, beside its KnownBuild (known_builds.cpp), so another region's disc is one row more;
+// a build with no row (an unchecked one: `qilin lift --unchecked`) has none of these parts.
+//
+// Runtime code: no std::format.
+#pragma once
+
+#include <cstdint>
+#include <string_view>
+
+namespace wheeler {
+
+struct GamePlaces {
+    std::string_view sha256;  // the game's program (1ST_READ.BIN), as its KnownBuild
+    // Shinobi's settings library: the work area it keeps, and its three queries (replaced).
+    uint32_t settings_work_area = 0;
+    uint32_t get_language = 0, get_sound_mode = 0, set_sound_mode = 0;
+    // The race camera's aspect (a float, 4/3 as built), the copy 0x8C0529C0 saves and restores, the
+    // word that is 1 while the split-screen views set their cameras, the four views (their size),
+    // and the culling planes the perspective setup leaves.
+    uint32_t aspect = 0, saved_aspect = 0, in_views = 0;
+    uint32_t views = 0, view_size = 0;
+    uint32_t planes = 0;
+    // The console the boot ROM says it is (shinobi::set_bios_region): its area ('0' Japan, '1'
+    // the Americas, '2' Europe) and broadcast ('0' NTSC, '1' PAL), as the disc's region is.
+    char console_area = '1', console_broadcast = '0';
+};
+
+// The row for a build by its program's SHA-256; null for one the port doesn't know.
+const GamePlaces* game_places(std::string_view sha256);
+
+}  // namespace wheeler

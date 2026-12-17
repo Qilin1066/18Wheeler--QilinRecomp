@@ -24,12 +24,14 @@
 #include "disc_audio.hpp"
 #include "drive.hpp"
 #include "game.hpp"
+#include "game_places.hpp"
 #include "gdrom.hpp"
 #include "guest.hpp"
 #include "memory.hpp"
 #include "onchip.hpp"
 #include "interrupts.hpp"
 #include "clock.hpp"
+#include "console.hpp"
 #include "program.hpp"
 #include "pvr.hpp"
 #include "rtc.hpp"
@@ -162,7 +164,8 @@ Disc read_disc(const std::filesystem::path& path) {
 
 // Bring-up: every five seconds of guest time, a line saying where the game is (the instruction
 // of its last access outside the CPU's registers) and how many pictures it has shown, so a
-// run that shows nothing still says whether the game is running and where.
+// run that shows nothing still says whether the game is running and where. Only with
+// QILIN_PROGRESS=1 (dreamcast::video::on_blank): a player's errors log stays free of it.
 void progress() {
     // Every five seconds of guest time.
     static uint64_t reported = 0;
@@ -221,8 +224,25 @@ int run(int argc, char** argv) {
     rt::log("wheeler: %s (%s): 1ST_READ.BIN %zu bytes, the build's; IP.BIN %zu bytes", argv[1],
             disc.image ? "disc image" : "extracted folder", disc.program.size(), disc.ip_bin.size());
     const qilin::KnownBuild* build = qilin::known_build(sha);
-    if (!build || !build->sound_driver_size) rt::fatal("this boot program has no supported sound driver");
-    if (build->variable_fp_bank) rt::g_fp_call_mask = 3;
+    // Another build of the game than the port's (qilin lift --unchecked made it from this disc):
+    // no places for the port's own parts (game_places.hpp), and every stop says what the disc is
+    // and what to report. Its sound driver, if it is a known build's driver byte for byte, is
+    // that one (qilin armlift found it the same way: bootfile.hpp's find_sound_driver).
+    const wheeler::GamePlaces* const places = wheeler::game_places(sha);
+    const auto ip = qilin::IpBin::parse(disc.ip_bin);
+    std::optional<std::size_t> driver_size;
+    if (build && build->sound_driver_size) driver_size = build->sound_driver_size;
+    if (!build) {
+        static const std::string ip_sha = qilin::sha256_hex(disc.ip_bin);
+        static const std::string title = ip ? ip->title : std::string(), product = ip ? ip->product_number : std::string(),
+                                 version = ip ? ip->version : std::string();
+        dreamcast::program::set_unchecked({.game = "18 Wheeler: American Pro Trucker", .title = title, .product = product,
+                                           .version = version, .boot_file = "1ST_READ.BIN", .boot_sha256 = sha, .ip_sha256 = ip_sha,
+                                           .issues = "https://github.com/Qilin1066/18Wheeler--QilinRecomp/issues"});
+        if (const auto found = qilin::find_sound_driver(disc.program)) driver_size = found->size;
+    }
+    if (!driver_size) rt::fatal("this boot program has no supported sound driver");
+    if (build && build->variable_fp_bank) rt::g_fp_call_mask = 3;
 
     // Static: run returns (a stop's report, the game's end) with the sound, interrupt and display
     // threads still using guest memory, and main ends the process without destructors. A local
@@ -237,13 +257,25 @@ int run(int argc, char** argv) {
     dreamcast::ta::map();
     dreamcast::map_sh4_peripherals();
     shinobi::map_rtc();
-    const shinobi::sound_cpu::Session sound_cpu(build->sound_driver_size);
+    const shinobi::sound_cpu::Session sound_cpu(driver_size);
     // CD audio from the image (none from a folder). Static, as the memory: the sound thread reads it to the end.
     static std::optional<shinobi::DiscAudio> cd_audio;
     if (disc.image) cd_audio.emplace(*disc.image);
     dreamcast::map_aica(cd_audio ? &*cd_audio : nullptr);
-    shinobi::set_bios_region('2', '1');  // a retail European console (Europe, PAL), as the disc is
+    // The console the disc is for: the build's (a retail European console, Europe and PAL, for the
+    // European disc); an unchecked build's from IP.BIN's areas (Europe alone: PAL).
+    if (places) {
+        shinobi::set_bios_region(places->console_area, places->console_broadcast);
+    } else {
+        const std::string areas = ip ? ip->area_symbols : std::string();
+        const bool europe_only = areas.find('E') != std::string::npos && areas.find('U') == std::string::npos &&
+                                 areas.find('J') == std::string::npos;
+        shinobi::set_bios_region(europe_only ? '2' : areas.find('U') != std::string::npos ? '1' : areas.find('J') != std::string::npos ? '0' : '2',
+                                 europe_only ? '1' : '0');
+    }
     shinobi::install_bios(*disc.drive);
+    if (places) wheeler::install_console_settings(*places);
+    wheeler::use_game_places(places, build ? build->interrupt_entry : 0u);
     dreamcast::video::start();
     dreamcast::sound::start();
     // A GD-ROM DMA's end is the system bus's normal event 14 (0xA40), delivered at the next poll.

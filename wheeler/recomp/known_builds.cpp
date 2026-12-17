@@ -6,6 +6,7 @@
 #include <span>
 
 #include "bootfile.hpp"
+#include "game_places.hpp"
 #include "identify.hpp"
 
 namespace qilin {
@@ -50,27 +51,52 @@ constexpr ArmDispatchTable kRetailSoundDispatch[] = {
 // round, and gives up after 0x100000 rounds; only an interrupt's handler changes the word. The game
 // waits there for each picture, the menus and the race alike (docs/startup.md, "Waiting").
 constexpr uint32_t kRetailIdle[] = {0x8C174CDAu};
+// Shinobi's settings queries, the language (0x8C15C0E0) and the sound mode (0x8C15C000, set
+// 0x8C15BFA0): answered from wheeler.ini (wheeler/src/game.cpp, install_console_settings).
+constexpr uint32_t kRetailReplaced[] = {0x8C15BFA0u, 0x8C15C000u, 0x8C15C0E0u};
 // Start-up (0x8C010000) copies 0x8C010100-0x8C012160 to 0x8C004000 and runs it there.
 constexpr std::array<KnownBuild, 1> kKnownBuilds{{
     {.sha256 = "0cc3b6eae916cf98482f6effc7bf2964dfcd44ae9c2dc91c16e059185324f806",
      .file = "1ST_READ.BIN", .product_number = "MK-5106450", .version = "V1.700",
-     .title = "18 Wheeler: American Pro Trucker (Europe)", .setjmp = 0x8C195144u, .idle = kRetailIdle, .extra_entries = kRetailEntries,
+     .title = "18 Wheeler: American Pro Trucker (Europe)", .setjmp = 0x8C195144u, .replaced = kRetailReplaced, .idle = kRetailIdle, .extra_entries = kRetailEntries,
      .variable_fp_bank = true,
      .interrupt_entry = 0x8C0040D4u, .dynamic_fp_entries = kRetailDynamicFp,
      .function_ranges = kRetailRanges, .callback_tables = kRetailCallbacks,
      .branch_tables = kRetailBranches, .jump_returns = kRetailJumpReturns,
      .sound_driver_offset = 0x1AD9C4u, .sound_driver_size = 0xF7C8u, .sound_dispatch_tables = kRetailSoundDispatch,
-     .startup_copy = {.source = 0x8C010100u, .destination = 0x8C004000u, .end = 0x8C006060u}},
+     .startup_copy = {.source = 0x8C010100u, .destination = 0x8C004000u, .end = 0x8C006060u},
+     .sound_driver_sha256 = "b775b13ab0df29a93cf98f8aff3beb1b7637c1952018dab706e2b3ad4d5f9887"},
 }};
+
+// What the port's own parts work on in each build (game_places.hpp; wheeler/src/game.cpp has
+// what each is): Shinobi's settings queries (kRetailReplaced) and their work area, the race
+// camera's aspect and its saved copy, the split-screen views, the culling planes, and the console
+// the disc is for (a retail European one, PAL).
+constexpr wheeler::GamePlaces kGamePlaces[] = {
+    {.sha256 = "0cc3b6eae916cf98482f6effc7bf2964dfcd44ae9c2dc91c16e059185324f806",
+     .settings_work_area = 0x8C217B5Cu, .get_language = 0x8C15C0E0u, .get_sound_mode = 0x8C15C000u, .set_sound_mode = 0x8C15BFA0u,
+     .aspect = 0x8C1CE918u, .saved_aspect = 0x8C4AB080u, .in_views = 0x8C1EA69Cu, .views = 0x8C54ECC4u, .view_size = 0x78u,
+     .planes = 0x8C39F038u, .console_area = '2', .console_broadcast = '1'},
+};
 
 }  // namespace
 
 std::span<const KnownBuild> known_builds() { return kKnownBuilds; }
 
+}  // namespace qilin
+
+const wheeler::GamePlaces* wheeler::game_places(std::string_view sha256) {
+    for (const GamePlaces& p : qilin::kGamePlaces)
+        if (p.sha256 == sha256) return &p;
+    return nullptr;
+}
+
+namespace qilin {
+
 std::span<const SupportedDisc> supported_discs() {
     static const SupportedDisc kDiscs[] = {
         {"18 Wheeler: American Pro Trucker (Europe)", "MK-5106450", "V1.700", "1ST_READ.BIN",
-         known_sha256("1ST_READ.BIN", "MK-5106450")},
+         known_sha256("1ST_READ.BIN", "MK-5106450"), "18WHEELER", "https://github.com/Qilin1066/18Wheeler--QilinRecomp/issues"},
     };
     return kDiscs;
 }

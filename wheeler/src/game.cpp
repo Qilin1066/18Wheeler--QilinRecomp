@@ -1,11 +1,97 @@
 // 18 Wheeler hooks for the shared Dreamcast runtime.
 #include "game.hpp"
 #include "bios.hpp"
+#include "console.hpp"
+#include "game_places.hpp"
 #include "system.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
+
+namespace wheeler {
+
+namespace rt = qilin::rt;
+
+namespace {
+
+// From wheeler.ini's [console] (dreamcast/src/video.cpp calls set_console before the game starts).
+uint32_t g_language = 1;  // Shinobi's numbers: 0 Japanese, 1 English, 2 German, 3 French, 4 Spanish, 5 Italian
+uint32_t g_sound = 0;     // 0 stereo, 1 mono
+void (*g_save_sound_mode)(bool) = nullptr;
+
+// Shinobi's settings library in 1ST_READ.BIN, as in MSR.BIN: the work area the game gives it is
+// kept at 0x8C217B5C (GamePlaces::settings_work_area: the build's), and the queries fail (-1) without one. On the console each query first
+// reads the settings block from flash memory (block 5 of partition 2, through 0x8C15F4E0) into
+// the boot ROM's copy at 0x8C000078: the language is its byte 5 (0x8C00007D), the sound mode its
+// byte 6 (0x8C00007E). The port's flash memory has no such block, so the lifted queries failed
+// and the game (0x8C052080 keeps the language at 0x8C27354C) was always in English.
+uint32_t g_work_area = 0;  // the build's (install_console_settings)
+constexpr uint32_t kLanguageCopy = 0x8C00007Du, kSoundCopy = 0x8C00007Eu;
+
+bool has_work_area() { return rt::ld32(g_work_area) != 0; }
+
+// A query: the value through r4, r0 0; -1 for a null r4 or no work area (r4's word is 0 then,
+// as the lifted code leaves it, unless r4 is null).
+void answer(rt::Context& c, uint32_t copy, uint32_t value) {
+    if (c.r[4] == 0) {
+        c.r[0] = 0xFFFFFFFFu;
+        return;
+    }
+    if (!has_work_area()) {
+        rt::st32(c.r[4], 0);
+        c.r[0] = 0xFFFFFFFFu;
+        return;
+    }
+    rt::st8(copy, static_cast<uint8_t>(value));
+    rt::st32(c.r[4], value);
+    c.r[0] = 0;
+}
+
+// 0x8C15C0E0: the language (the game's set-up, 0x8C052080, asks for it once).
+void get_language(rt::Context& c) { answer(c, kLanguageCopy, g_language); }
+
+// 0x8C15C000: the sound mode (the same set-up: stereo when 0).
+void get_sound_mode(rt::Context& c) { answer(c, kSoundCopy, g_sound); }
+
+// 0x8C15BFA0: the game's sound option (0x8C060F2A, 0x8C060F48) sets the mode, r4 0 or 1, else
+// -1. The console writes it to the boot ROM's copy and to flash memory; for the port the record
+// is wheeler.ini (video.cpp saves it), so flash memory isn't written.
+void set_sound_mode(rt::Context& c) {
+    if (!has_work_area() || c.r[4] > 1) {
+        c.r[0] = 0xFFFFFFFFu;
+        return;
+    }
+    rt::st8(kSoundCopy, static_cast<uint8_t>(c.r[4]));
+    g_sound = c.r[4];
+    if (g_save_sound_mode) g_save_sound_mode(g_sound == 0);
+    c.r[0] = 0;
+}
+
+}  // namespace
+
+// The build's places (game_places.hpp): null for an unchecked build, which has no widescreen and
+// whose interrupt entry isn't known.
+const GamePlaces* g_places = nullptr;
+uint32_t g_interrupt_entry = 0;
+
+void install_console_settings(const GamePlaces& places) {
+    g_work_area = places.settings_work_area;
+    const std::array<rt::Provided, 3> natives{{
+        {places.get_language, "Shinobi: the console's language", get_language},
+        {places.get_sound_mode, "Shinobi: the console's sound mode", get_sound_mode},
+        {places.set_sound_mode, "Shinobi: set the console's sound mode", set_sound_mode},
+    }};
+    rt::provide(natives);
+}
+
+void use_game_places(const GamePlaces* places, uint32_t interrupt_entry) {
+    g_places = places;
+    g_interrupt_entry = interrupt_entry;
+}
+
+}  // namespace wheeler
 
 namespace dreamcast::game {
 
@@ -14,10 +100,13 @@ namespace rt = qilin::rt;
 namespace {
 
 void deliver_interrupt(rt::Context& c, uint32_t event) {
-    constexpr uint32_t entry = 0x8C0040D4u;
-    // Katana's bootstrap attaches this entry to VBR+0x600 by way of a
-    // trampoline whose final word contains the destination address.
-    if (!rt::in_ram(c.vbr + 0x614u) || rt::ld32(c.vbr + 0x614u) != entry)
+    // The build's (KnownBuild::interrupt_entry, 0x8C0040D4 on the European disc). Katana's
+    // bootstrap attaches this entry to VBR+0x600 by way of a trampoline whose final word contains
+    // the destination address; an unchecked build's is that word, whatever it is (and a stop at
+    // once if the lift didn't find it).
+    const bool trampoline = rt::in_ram(c.vbr + 0x614u);
+    const uint32_t entry = wheeler::g_interrupt_entry ? wheeler::g_interrupt_entry : trampoline ? rt::ld32(c.vbr + 0x614u) : 0u;
+    if (!trampoline || !entry || rt::ld32(c.vbr + 0x614u) != entry)
         throw rt::Stop{rt::Stop::Unsupported, c.pr, c.vbr + 0x600u};
     const rt::Context saved = c;
     c.sgr = c.r[15];
@@ -42,8 +131,11 @@ void timer_interrupt(rt::Context& c, uint32_t intevt) {
     deliver_interrupt(c, intevt);
 }
 
-void set_console(unsigned language, bool) { shinobi::set_bios_language(language); }
-void on_sound_mode(void (*)(bool)) {}
+void set_console(unsigned language, bool stereo) {
+    shinobi::set_bios_language(language);  // stops for anything but 0 to 5
+    wheeler::g_language = language, wheeler::g_sound = stereo ? 0u : 1u;
+}
+void on_sound_mode(void (*save)(bool stereo)) { wheeler::g_save_sound_mode = save; }
 // The 3D camera widened for the screen (game.hpp). The game has no screen
 // mode of its own: its perspective setup (0x8C157AE0: angle, aspect
 // width/height, near, far) loads the projection into the matrix unit and
@@ -60,13 +152,12 @@ float flt(uint32_t v) { return std::bit_cast<float>(v); }
 uint32_t bits(float f) { return std::bit_cast<uint32_t>(f); }
 
 constexpr float kOwnAspect = 4.0f / 3.0f;
-constexpr uint32_t kAspect = 0x8C1CE918u;      // the race camera's aspect (4/3 as built)
-constexpr uint32_t kSavedAspect = 0x8C4AB080u; // 0x8C0529C0's saved copy, restored into kAspect
-constexpr uint32_t kInViews = 0x8C1EA69Cu;     // 1 while 0x8C0757E0 sets each view's camera in turn
-constexpr uint32_t kViews = 0x8C54ECC4u, kViewSize = 0x78u, kViewCount = 4;
-// The culling planes 0x8C157AE0 sets: +0 cos and +8 sin of the horizontal
-// half angle, +0x24 cos and +0x28 sin of the vertical one.
-constexpr uint32_t kPlanes = 0x8C39F038u;
+// The places (wheeler::GamePlaces, the build's; the European disc's in brackets): the race
+// camera's aspect (0x8C1CE918, 4/3 as built), 0x8C0529C0's saved copy restored into it
+// (0x8C4AB080), the word that is 1 while 0x8C0757E0 sets each view's camera in turn (0x8C1EA69C),
+// the views (0x8C54ECC4, 0x78 bytes each), and the culling planes 0x8C157AE0 sets (0x8C39F038:
+// +0 cos and +8 sin of the horizontal half angle, +0x24 cos and +0x28 sin of the vertical one).
+constexpr uint32_t kViewCount = 4;
 float g_applied = 1.0f;  // what widen_to last gave the race camera
 
 }  // namespace
@@ -75,6 +166,9 @@ float g_applied = 1.0f;  // what widen_to last gave the race camera
 // horizontal half angle's tangent over the vertical's is its aspect.
 float widening() {
     namespace rt = qilin::rt;
+    const wheeler::GamePlaces* p = wheeler::g_places;
+    if (!p) return 1.0f;  // an unchecked build: no widescreen
+    const uint32_t kPlanes = p->planes;
     const float hc = flt(rt::ld32(kPlanes)), hs = flt(rt::ld32(kPlanes + 8));
     const float vc = flt(rt::ld32(kPlanes + 0x24)), vs = flt(rt::ld32(kPlanes + 0x28));
     if (!(hc > 0.0f && vc > 0.0f && vs > 0.0f && hs > 0.0f)) return 1.0f;
@@ -90,6 +184,10 @@ float widening() {
 
 void widen_to(float target) {
     namespace rt = qilin::rt;
+    const wheeler::GamePlaces* p = wheeler::g_places;
+    if (!p) return;  // an unchecked build: no widescreen
+    const uint32_t kAspect = p->aspect, kSavedAspect = p->saved_aspect, kInViews = p->in_views;
+    const uint32_t kViews = p->views, kViewSize = p->view_size;
     target = std::isfinite(target) ? std::clamp(target, 1.0f, 3.0f) : 1.0f;
     // Between views the game holds a view's aspect in kAspect and puts its own back after.
     if (rt::ld32(kInViews) != 0) return;

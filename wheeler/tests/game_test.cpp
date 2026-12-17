@@ -3,6 +3,7 @@
 // memory the game keeps its cameras in; docs/startup.md, "Widescreen"), the cab view's HUD
 // placement (hud_viewports), the interrupt entry's check, and the known build's table entries
 // main.cpp relies on.
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -12,11 +13,14 @@
 #include <string_view>
 #include <utility>
 
+#include "../src/console.hpp"
 #include "bootfile.hpp"
+#include "game_places.hpp"
 #include "game.hpp"
 #include "guest.hpp"
 #include "identify.hpp"
 #include "memory.hpp"
+#include "system.hpp"
 #include "ta.hpp"
 
 namespace rt = qilin::rt;
@@ -210,9 +214,65 @@ void test_known_build() {
     CHECK(build->idle.size() == 1);
     CHECK(build->startup_copy.end - build->startup_copy.destination == 0x2060u);
     CHECK(build->startup_copy.source == 0x8C010100u && build->startup_copy.destination == 0x8C004000u);
+    // Shinobi's settings queries are the port's (test_console).
+    CHECK(build->replaced.size() == 3);
+    for (const uint32_t at : build->replaced) CHECK(rt::native_at(at) != nullptr);
+}
+
+int g_saved_mode = -1;  // what the settings were told: 1 stereo, 0 mono
+
+// Shinobi's language and sound-mode queries, and setting the sound mode: the game is in the
+// settings' language (it was always in English), and its sound option is kept.
+void test_console() {
+    wheeler::install_console_settings(*wheeler::game_places(qilin::supported_discs()[0].sha256));
+    game::set_console(2, false);  // German, mono
+    game::on_sound_mode([](bool stereo) { g_saved_mode = stereo ? 1 : 0; });
+    constexpr uint32_t kGetLanguage = 0x8C15C0E0u, kGetSound = 0x8C15C000u, kSetSound = 0x8C15BFA0u;
+    constexpr uint32_t kWorkArea = 0x8C217B5Cu, kOut = 0x8C600000u;
+    rt::Context c;
+    const auto call = [&](uint32_t native, uint32_t r4) {
+        c.r[4] = r4;
+        rt::native_at(native)->fn(c);
+        return c.r[0];
+    };
+    // No work area yet: the queries fail and leave 0; a null r4 fails without a store.
+    rt::st32(kWorkArea, 0);
+    rt::st32(kOut, 0xDEADBEEFu);
+    CHECK(call(kGetLanguage, kOut) == 0xFFFFFFFFu && rt::ld32(kOut) == 0);
+    CHECK(call(kGetLanguage, 0) == 0xFFFFFFFFu);
+    CHECK(call(kSetSound, 0) == 0xFFFFFFFFu && g_saved_mode == -1);
+    // With one: the answers, and the boot ROM's copies the queries leave.
+    rt::st32(kWorkArea, 0x8C300000u);
+    CHECK(call(kGetLanguage, kOut) == 0 && rt::ld32(kOut) == 2 && rt::ld8(0x8C00007Du) == 2);
+    CHECK(call(kGetSound, kOut) == 0 && rt::ld32(kOut) == 1 && rt::ld8(0x8C00007Eu) == 1);
+    // Setting it: 0 or 1 only, passed on for the settings file.
+    CHECK(call(kSetSound, 2) == 0xFFFFFFFFu && g_saved_mode == -1);
+    CHECK(call(kSetSound, 0) == 0 && g_saved_mode == 1);
+    CHECK(call(kGetSound, kOut) == 0 && rt::ld32(kOut) == 0);
+    rt::st32(kWorkArea, 0);
 }
 
 }  // namespace
+
+// The known build's places (game_places.hpp, known_builds.cpp) are the ones the tests here
+// name, its natives are its replaced functions; and without places (an unchecked build) there is
+// no widescreen and the game's places aren't touched.
+void test_game_places() {
+    const qilin::KnownBuild* build = qilin::known_build(qilin::supported_discs()[0].sha256);
+    const wheeler::GamePlaces* places = wheeler::game_places(qilin::supported_discs()[0].sha256);
+    CHECK(build && places);
+    if (!build || !places) return;
+    CHECK(places->aspect == kAspect && places->views == kViews && places->view_size == kViewSize && places->planes == kPlanes);
+    CHECK(places->console_area == '2' && places->console_broadcast == '1');  // the European disc
+    for (const uint32_t native : {places->get_language, places->get_sound_mode, places->set_sound_mode})
+        CHECK(std::ranges::find(build->replaced, native) != build->replaced.end());
+    CHECK(wheeler::game_places("0000000000000000000000000000000000000000000000000000000000000000") == nullptr);
+    wheeler::use_game_places(nullptr, 0);
+    rt::st32(kAspect, 0x3FAAAAABu);
+    game::widen_to(2.0f);
+    CHECK(rt::ld32(kAspect) == 0x3FAAAAABu && game::widening() == 1.0f);
+    wheeler::use_game_places(places, build->interrupt_entry);
+}
 
 int main() {
     rt::GuestMemory memory;
@@ -221,10 +281,12 @@ int main() {
         return 1;
     }
     rt::g_mem = memory.base();
+    test_game_places();
     test_widen_to();
     test_widening();
     test_hud_viewports();
     test_interrupt_entry();
+    test_console();
     test_known_build();
     rt::g_mem = nullptr;
     if (g_failures) {
