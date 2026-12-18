@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- In widescreen cab view, the rear-view picture stays inside the mirror frame.
 - Android: a CUE sheet saved with a byte order mark (as some Windows editors save it) no longer loses its first track when its folder is chosen, which left the game without its data track. A sheet naming one track twice in different case no longer fails the copy.
 - Android: a folder that also holds other files with the same name, or a name with a slash (as cloud drives allow), can be chosen: only the disc's own files must be there once.
 - Android: a file chosen with "Choose game (CHD file)" that isn't a CHD is refused at once, from its first bytes, instead of after copying all of it.

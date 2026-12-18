@@ -80,6 +80,8 @@ void test_widen_to() {
     rt::st32(view(0) + 12, 8u), stf(view(0) + 0x60, 320.0f), stf(view(0) + 0x64, 240.0f);
     rt::st32(view(1) + 12, 0u), stf(view(1) + 0x60, 320.0f), stf(view(1) + 0x64, 240.0f), stf(view(1) + 0x6C, 7.0f);
     rt::st32(view(2) + 12, 8u), stf(view(2) + 0x60, 320.0f), stf(view(2) + 0x64, 0.0f), stf(view(2) + 0x6C, 7.0f);
+    rt::st32(view(3) + 12, 8u), stf(view(3) + 0x5C, 160.0f), stf(view(3) + 0x58, 0.0f);
+    stf(view(3) + 0x60, 320.0f), stf(view(3) + 0x64, 96.0f);
     stf(kSavedAspect, kOwnAspect);
     rt::st32(kInViews, 0);
 
@@ -89,6 +91,7 @@ void test_widen_to() {
     CHECK(about(ldf(view(0) + 0x6C), 2.0f));   // 320/240, widened
     CHECK(ldf(view(1) + 0x6C) == 7.0f);        // not in use: left alone
     CHECK(ldf(view(2) + 0x6C) == 7.0f);        // no height: left alone
+    CHECK(about(ldf(view(3) + 0x6C), 320.0f / 96.0f));  // the cab mirror keeps its projection
 
     // No saved copy yet (0): none made.
     stf(kSavedAspect, 0.0f);
@@ -159,6 +162,7 @@ void test_hud_viewports() {
     CHECK(out.player[0].width == 640.0f && out.player[0].height == 480.0f);
     CHECK(out.minimum_depth == 1e16f);  // a lens flare at the far plane isn't HUD
     CHECK(out.centred[0].x == 160.0f && out.centred[0].width == 320.0f);  // the mirror stays
+    CHECK(out.views[0] == out.centred[0]);
     CHECK(out.centred[1].x == 192.0f && out.centred[1].y == 304.0f);  // SHIFT UP! stays
 
     // Any other view (no mirror, or the mirror's place at the far plane): the HUD keeps its 4:3.
