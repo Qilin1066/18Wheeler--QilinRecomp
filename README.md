@@ -68,6 +68,8 @@ For another region's or version's disc (`qilin identify` says it is built unchec
 
 Other CMake options: `-DQILIN_SANITIZE=address,undefined` (GCC and Clang) builds everything with those sanitizers, as CI's `linux-x64-asan-ubsan` job does; `-DQILIN_HOST=OFF` leaves out SDL3, Vulkan and the game (CI's ThreadSanitizer job builds `dreamcast_clock_test` so); `-DQILIN_PLAYER_KIT=ON` builds the downloads' `libwheeler_kit.a` and `build-flags.txt` (`tools/player-kit`); `-DQILIN_WATCH=ON` (with `QILIN_GEN_DIR` and `QILIN_BRINGUP`) enables the `QILIN_WATCH` switch below.
 
+The differential test runs lifted functions against the original code under QEMU (`qemu-system-sh4`, run as a tool; Linux or Windows) and compares everything they leave behind: build `qilin_difftest` in the game's build (`--target qilin_difftest`), then `python3 tools/difftest/difftest.py --harness build-game/qilin_difftest --bin disc/1ST_READ.BIN --gen gen` (`--only <address>` for one function, `--limit`, `--shuffle`, `--report out.json`). It knows only the European `1ST_READ.BIN`; its docstring says what it compares and what it can't.
+
 Keep `disc/` and `gen/` local. The player kit uses the same extraction and lift commands for both processors, then compiles the generated sources on the player's computer.
 
 ## Gameplay smoke tests

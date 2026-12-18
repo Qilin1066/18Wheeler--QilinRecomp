@@ -203,6 +203,11 @@ find_package(Threads REQUIRED)
 include(host/host.cmake)
 include(dreamcast/dreamcast.cmake)
 include(tools/shared/shared.cmake)  # the shared files' check, a test
+# The differential test's own checks, without QEMU or the game (tools/difftest/difftest_test.py):
+# its addresses are the known build's, and it reads the harness's results on every system.
+if(Python3_Interpreter_FOUND)
+    add_test(NAME difftest_test COMMAND Python3::Interpreter -B "${CMAKE_SOURCE_DIR}/tools/difftest/difftest_test.py")
+endif()
 qilin_dreamcast_tests(wheeler "18 Wheeler")
 if(QILIN_HOST)
     # The host layer and the settings menu: the game's name in messages, the window's title, the
