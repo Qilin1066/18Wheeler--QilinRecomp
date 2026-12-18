@@ -80,6 +80,8 @@ void test_widen_to() {
     rt::st32(view(0) + 12, 8u), stf(view(0) + 0x60, 320.0f), stf(view(0) + 0x64, 240.0f);
     rt::st32(view(1) + 12, 0u), stf(view(1) + 0x60, 320.0f), stf(view(1) + 0x64, 240.0f), stf(view(1) + 0x6C, 7.0f);
     rt::st32(view(2) + 12, 8u), stf(view(2) + 0x60, 320.0f), stf(view(2) + 0x64, 0.0f), stf(view(2) + 0x6C, 7.0f);
+    rt::st32(view(3) + 12, 8u), stf(view(3) + 0x5C, 160.0f), stf(view(3) + 0x58, 0.0f);
+    stf(view(3) + 0x60, 320.0f), stf(view(3) + 0x64, 96.0f);
     stf(kSavedAspect, kOwnAspect);
     rt::st32(kInViews, 0);
 
@@ -89,6 +91,7 @@ void test_widen_to() {
     CHECK(about(ldf(view(0) + 0x6C), 2.0f));   // 320/240, widened
     CHECK(ldf(view(1) + 0x6C) == 7.0f);        // not in use: left alone
     CHECK(ldf(view(2) + 0x6C) == 7.0f);        // no height: left alone
+    CHECK(about(ldf(view(3) + 0x6C), 320.0f / 96.0f));  // the cab mirror keeps its projection
 
     // No saved copy yet (0): none made.
     stf(kSavedAspect, 0.0f);
@@ -159,6 +162,7 @@ void test_hud_viewports() {
     CHECK(out.player[0].width == 640.0f && out.player[0].height == 480.0f);
     CHECK(out.minimum_depth == 1e16f);  // a lens flare at the far plane isn't HUD
     CHECK(out.centred[0].x == 160.0f && out.centred[0].width == 320.0f);  // the mirror stays
+    CHECK(out.views[0] == out.centred[0]);
     CHECK(out.centred[1].x == 192.0f && out.centred[1].y == 304.0f);  // SHIFT UP! stays
 
     // Any other view (no mirror, or the mirror's place at the far plane): the HUD keeps its 4:3.
@@ -274,6 +278,22 @@ void test_game_places() {
     wheeler::use_game_places(places, build->interrupt_entry);
 }
 
+// An unchecked build's console, from IP.BIN's area symbols (main.cpp): an area and a broadcast
+// that go together, Europe and PAL when the areas can't be read (it was Europe and NTSC).
+void test_console_for_areas() {
+    const auto is = [](std::string_view areas, char area, char broadcast) {
+        const wheeler::ConsoleRegion r = wheeler::console_for_areas(areas);
+        return r.area == area && r.broadcast == broadcast;
+    };
+    CHECK(is("E      ", '2', '1'));
+    CHECK(is("  U    ", '1', '0'));
+    CHECK(is("J      ", '0', '0'));
+    CHECK(is("JUE    ", '1', '0'));
+    CHECK(is("J E    ", '0', '0'));
+    CHECK(is("", '2', '1'));
+    CHECK(is("       ", '2', '1'));
+}
+
 int main() {
     rt::GuestMemory memory;
     if (!memory.ok()) {
@@ -288,6 +308,7 @@ int main() {
     test_interrupt_entry();
     test_console();
     test_known_build();
+    test_console_for_areas();
     rt::g_mem = nullptr;
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);

@@ -37,7 +37,9 @@ switch ($Mode) {
 
 $endPicture = $frames[-1]
 $failure = $null
-$info = [Diagnostics.ProcessStartInfo]::new($runtimePath, '"' + $discPath + '"')
+# Quoted as the C runtime reads a command line: backslashes before the closing quote doubled, or
+# a folder's path ending in one (D:\disc\) reached the game as D:\disc" and wasn't found.
+$info = [Diagnostics.ProcessStartInfo]::new($runtimePath, '"' + ($discPath -replace '(\\+)$', '$1$1') + '"')
 $info.UseShellExecute = $false
 $info.CreateNoWindow = $true
 $info.RedirectStandardOutput = $true

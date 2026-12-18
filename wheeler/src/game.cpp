@@ -198,8 +198,11 @@ void widen_to(float target) {
     for (uint32_t k = 0; k < kViewCount; ++k) {
         const uint32_t view = kViews + k * kViewSize;
         const float width = flt(rt::ld32(view + 0x60)), height = flt(rt::ld32(view + 0x64));
-        if ((rt::ld32(view + 12) & 8u) && width > 0.0f && height > 0.0f)
-            rt::st32(view + 0x6C, bits(width / height * target));
+        if ((rt::ld32(view + 12) & 8u) && width > 0.0f && height > 0.0f) {
+            const bool mirror = flt(rt::ld32(view + 0x5C)) == 160.0f && flt(rt::ld32(view + 0x58)) == 0.0f &&
+                                width == 320.0f && height == 96.0f;
+            rt::st32(view + 0x6C, bits(width / height * (mirror ? 1.0f : target)));
+        }
     }
 }
 // The game has no movies: no movie player in its program and no movie on the disc (its six AFS
@@ -238,6 +241,7 @@ hud::Viewports hud_viewports(const ta::Scene& scene) {
     out.count = 1;
     out.minimum_depth = 1e16f;
     out.centred[0] = {160.0f, 0.0f, 320.0f, 96.0f};
+    out.views[0] = out.centred[0];
     out.centred[1] = {192.0f, 304.0f, 240.0f, 64.0f};
     return out;
 }

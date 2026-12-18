@@ -9,7 +9,7 @@ FPUL, FPSCR, both banks of floating-point registers, and every changed byte of
 the 16 MiB of RAM. Whole call trees run: a lifted
 function's lifted callees run too, on both sides.
 
-  difftest.py --harness build/qilin_difftest --bin disc/MSR.BIN --gen gen
+  difftest.py --harness build-game/qilin_difftest --bin disc/1ST_READ.BIN --gen gen
               [--trials 4] [--only ADDR] [--seed N] [--limit N] [--verbose]
 
 QEMU is the reference CPU, driven through its debugger port: it is run as a
@@ -48,27 +48,40 @@ code, so they are left out of the comparison; where a function reads FPSCR
 into a register and the only differences anywhere are in those bits, the
 trial is counted apart ("FPSCR status bits only"), not as a failure.
 
-Exit status 0 only if no function failed.
+18 Wheeler. The program is the European disc's 1ST_READ.BIN (the only build
+the constants below fit: another is refused). Its start-up copies
+0x8C010100-0x8C012160 to 0x8C004000 and runs it there (the interrupt entry
+among it): both machines start with that copy in place, as the game runs it.
+
+Exit status 0 only if no function failed and at least one was tested
+conclusively; a harness crash fails the run too.
 """
 import argparse
+import hashlib
 import collections
 import copy
 import json
 import os
+import queue
 import random
 import re
 import select
+import shutil
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 RAM, RAM_SIZE = 0x8C000000, 16 << 20
 BASE = 0x8C010000
-CODE_END = 0x8C0EE744       # MSR.BIN's game code ends (its data starts) here
-CODE_TOP = 0x8C15283C       # ... and the image, libraries included, ends here (for telling code addresses)
+CODE_END = 0x8C197790       # 1ST_READ.BIN's code, the libraries' included, ends (its data starts) here
+CODE_TOP = 0x8C220000       # ... and the image ends here (for telling code addresses)
+# The start-up's copy (KnownBuild::startup_copy): 0x8C010100-0x8C012160 run at 0x8C004000-0x8C006060.
+COPY_SOURCE, COPY, COPY_END = 0x8C010100, 0x8C004000, 0x8C006060
+PROGRAM_SHA256 = "0cc3b6eae916cf98482f6effc7bf2964dfcd44ae9c2dc91c16e059185324f806"  # the European disc's
 MAGIC = 0x8C00F000          # the return address the caller gives: zero memory below the image
 STUB = 0x8C00E000           # lds r0,fpscr ; rts ; nop: sets QEMU's FPU state, which debugger writes don't
 FPSCR = 0x00040000          # how the game runs: round to nearest, DN = 1, PR = SZ = FR = 0
@@ -373,7 +386,9 @@ class Original:
             else:
                 ended = f"stopped at {out[R_PC]:08x}"
 
-        self.gdb.monitor(f'pmemsave 0x0c000000 {RAM_SIZE} "{self.dump}"')
+        # (Forward slashes: the monitor reads a backslash in a quoted name as an escape, and a
+        # Windows temporary folder's path is full of them.)
+        self.gdb.monitor(f'pmemsave 0x0c000000 {RAM_SIZE} "{self.dump.replace(os.sep, "/")}"')
         with open(self.dump, "rb") as f:
             after = f.read()
         changed = {}
@@ -417,7 +432,7 @@ class Original:
         hw_pcs = {h[0] for h in hw}
         pcs = sorted(hw_pcs | ({self.cut[1]} if self.cut else set()))
         # The program's code can run at its uncached alias too (start-up does): break at both.
-        aliases = [pc ^ 0x20000000 for pc in pcs if BASE <= pc < CODE_TOP]
+        aliases = [pc ^ 0x20000000 for pc in pcs if is_code(pc)]
         for pc in pcs + aliases:
             self.gdb.ok(f"Z0,{pc:x},2")
         pending = list(hw)
@@ -616,27 +631,45 @@ class Original:
 class Lifted:
     """The lifted code, in qilin_difftest."""
 
-    def __init__(self, harness, image_path):
-        self.args = [harness, image_path]
+    def __init__(self, harness, image_path, code_end):
+        self.args = [harness, image_path, f"{code_end:08x}"]
         self.start()
 
     def start(self):
         self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+        # Its output through a thread, not select(): Windows' select() takes only sockets, so the
+        # test stopped on the first result there. b"" in the queue is the end of the output.
+        self.output, self.pending = queue.Queue(), b""
+        threading.Thread(target=self.pump, args=(self.proc.stdout, self.output), daemon=True).start()
         self.deadline = None
         self.loads = []      # the last run's last longword loads, oldest first: (address, value)
         self.all_loads = []  # ... and all its last loads: (address, value, size)
         self.hw = []     # the last run's hardware accesses: (pc, addr, size | 0x100 for a store, value)
 
+    @staticmethod
+    def pump(stream, output):
+        while True:
+            try:
+                part = os.read(stream.fileno(), 1 << 16)
+            except (OSError, ValueError):
+                part = b""
+            output.put(part)
+            if not part:
+                return
+
     def read(self, n):
-        data = b""
-        while len(data) < n:
+        while len(self.pending) < n:
             left = self.deadline - time.time()
-            if left <= 0 or not select.select([self.proc.stdout], [], [], left)[0]:
-                raise TimeoutError
-            part = os.read(self.proc.stdout.fileno(), n - len(data))
+            try:
+                if left <= 0:
+                    raise queue.Empty
+                part = self.output.get(timeout=left)
+            except queue.Empty:
+                raise TimeoutError from None
             if not part:
                 raise EOFError
-            data += part
+            self.pending += part
+        data, self.pending = self.pending[:n], self.pending[n:]
         return data
 
     def evaluate(self, op, fpscr, inputs):
@@ -790,7 +823,7 @@ def in_ram(addr):
 def repairable(addr):
     """A word input repair may change: in RAM, and not in the game's code, whose literals the
     lifted code has as constants (the harness stops stores there for the same reason)."""
-    return in_ram(addr) and not BASE <= addr < CODE_END
+    return in_ram(addr) and not BASE <= addr < CODE_END and not COPY <= addr < COPY_END
 
 
 def repair(lifted, fn, regs, writes, rng, ret_fn):
@@ -928,7 +961,12 @@ def expected_image(image, writes):
 def alias(a, b):
     """The same code address, cached in the lifted code (P1) and uncached in the original (P2): code the
     original ran at its uncached alias (start-up's cache set-up) leaves return addresses there."""
-    return (a ^ b) == 0x20000000 and BASE <= (min(a, b) & 0x9FFFFFFF) < CODE_TOP
+    return (a ^ b) == 0x20000000 and is_code(min(a, b) & 0x9FFFFFFF)
+
+
+def is_code(addr):
+    """In the program's image or the start-up's copy of it."""
+    return BASE <= addr < CODE_TOP or COPY <= addr < COPY_END
 
 
 def differences(ours, theirs, ours_mem, theirs_mem):
@@ -968,16 +1006,13 @@ def differences(ours, theirs, ours_mem, theirs_mem):
 
 
 def any_mode_functions(gen):
-    """Lifted functions that read the floating-point mode at run time (their trials vary it)."""
-    found = set()
-    for name in os.listdir(gen):
-        if name.startswith("lifted_"):
-            with open(os.path.join(gen, name)) as f:
-                text = f.read()
-            for m in re.finditer(r"^void fn_([0-9a-f]{8})\(rt::Context& c\) \{\n(.*?)^\}\n", text, re.S | re.M):
-                if "entry_fp_mode" in m.group(2):
-                    found.add(int(m.group(1), 16))
-    return found
+    """Lifted functions right in any floating-point mode (their trials vary it): table.cpp's third
+    field. (Looked for as "entry_fp_mode" in the code, which no lifted function has had since the
+    lifter reads the mode at run time with a switch on c.fpscr, the set was always empty, and no
+    trial ran a function in any mode but the entry's.)"""
+    with open(os.path.join(gen, "table.cpp")) as f:
+        text = f.read()
+    return {int(m[1], 16) for m in re.finditer(r"\{0x([0-9a-f]{8})u, gen::\w+, true, (?:true|false)\}", text)}
 
 
 def fpscr_readers(gen):
@@ -991,7 +1026,10 @@ def fpscr_readers(gen):
         for m in re.finditer(r"^void fn_([0-9a-f]{8})\(rt::Context& c\) \{\n(.*?)^\}\n", text, re.S | re.M):
             fn = int(m[1], 16)
             calls[fn] = {int(x, 16) for x in re.findall(r"fn_([0-9a-f]{8})\(c\)", m[2])}
-            if "= c.fpscr;" in m[2] or ", c.fpscr)" in m[2]:
+            # (Not the mode stops' `rt::fp_mode_stop(pc, c.fpscr);`: they read no value into the
+            # program, and counting them let status-bit differences pass in every dynamic function.)
+            body = re.sub(r"rt::fp_mode_stop\([^;]*;", "", m[2])
+            if "= c.fpscr;" in body or ", c.fpscr)" in body:
                 direct.add(fn)
     reach, grew = set(direct), True
     while grew:
@@ -1006,7 +1044,7 @@ def fpscr_readers(gen):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--harness", required=True, help="path to qilin_difftest")
-    ap.add_argument("--bin", required=True, help="the program (MSR.BIN)")
+    ap.add_argument("--bin", required=True, help="the program (the European disc's 1ST_READ.BIN)")
     ap.add_argument("--gen", required=True, help="qilin lift's output directory")
     ap.add_argument("--trials", type=int, default=4)
     ap.add_argument("--only", help="one function, by address")
@@ -1019,21 +1057,49 @@ def main():
     ap.add_argument("--report", help="write each function's outcome and inconclusive reasons here (JSON)")
     args = ap.parse_args()
 
+    # What the test runs, before anything starts (a missing one was a traceback from deep inside).
+    if not shutil.which("qemu-system-sh4"):
+        sys.exit("difftest: no qemu-system-sh4 on the PATH (apt install qemu-system-misc; Windows: QEMU's installer)")
+    if not os.path.isfile(args.harness):
+        sys.exit(f"difftest: no harness at {args.harness} (build qilin_difftest: cmake with -DQILIN_GEN_DIR)")
     with open(args.bin, "rb") as f:
         program = f.read()
+    # The addresses above are that build's: another program would be tested against the wrong code
+    # ranges and without its own start-up copy.
+    if hashlib.sha256(program).hexdigest() != PROGRAM_SHA256:
+        sys.exit(f"difftest: {args.bin} isn't the European disc's 1ST_READ.BIN (SHA-256 {PROGRAM_SHA256}), the build "
+                 f"this test's addresses are for")
     image = bytearray(RAM_SIZE)
     image[BASE - RAM:BASE - RAM + len(program)] = program
+    image[COPY - RAM:COPY_END - RAM] = program[COPY_SOURCE - BASE:COPY_SOURCE - BASE + COPY_END - COPY]
     image = bytes(image)
 
+    def code_half(addr):
+        """The instruction at addr as the game runs it (the copy included), or None outside the code."""
+        return struct.unpack_from("<H", image, addr - RAM)[0] if is_code(addr) and is_code(addr + 1) else None
+
+    if not os.path.isfile(os.path.join(args.gen, "table.cpp")):
+        sys.exit(f"difftest: {args.gen} has no table.cpp: is --gen the output of qilin lift {args.bin}?")
     all_lifted = lifted_functions(args.gen)
     functions = [int(args.only, 16)] if args.only else all_lifted
     if args.list:
         with open(args.list) as f:
             functions = [int(line, 16) for line in f if line.strip()]
+    # An address that isn't a lifted function's start was tried all the same, every trial "not
+    # lifted", and the run ended as untested without saying why.
+    unknown = sorted(set(functions) - set(all_lifted))
+    if unknown:
+        sys.exit(f"difftest: not a lifted function in {args.gen}: " + " ".join(f"{f:08x}" for f in unknown[:8]) +
+                 (f" (+{len(unknown) - 8} more)" if len(unknown) > 8 else ""))
     readers = fpscr_readers(args.gen)
     any_mode = any_mode_functions(args.gen)
     # A function that only returns (rts ; nop): where repaired indirect calls go.
-    ret_fn = next(f for f in all_lifted if struct.unpack_from("<2H", program, f - BASE) == (0x000B, 0x0009))
+    # (Read from the image: a function in the start-up's copy is below BASE, where an offset into the
+    # file was negative and read its end.)
+    ret_fn = next((f for f in all_lifted if (code_half(f), code_half(f + 2)) == (0x000B, 0x0009)), None)
+    if ret_fn is None:
+        sys.exit(f"difftest: no lifted function in {args.gen} is only rts ; nop: is --gen the output of "
+                 f"qilin lift {args.bin}?")
     repaired = collections.Counter()
     crashed = set()
     hw_trials = collections.Counter()  # per function: trials with hardware accesses that reached the original
@@ -1052,7 +1118,7 @@ def main():
     passed_cut = 0
     with tempfile.TemporaryDirectory() as workdir:
         original = Original(image, workdir)
-        lifted = Lifted(args.harness, args.bin)
+        lifted = Lifted(args.harness, args.bin, CODE_END)
         original.evaluate = lifted.evaluate
         try:
             for index, fn in enumerate(functions):
@@ -1084,8 +1150,7 @@ def main():
                             # A callee returned somewhere other than where it was called from: longjmp,
                             # to the address its buffer holds. The original is stopped when it gets there.
                             cut = ("jump", value, pc)
-                        elif status == "ran too long" and struct.unpack_from("<H", program, pc - BASE)[0] == 0xAFFE \
-                                if BASE <= pc < BASE + len(program) else False:
+                        elif status == "ran too long" and code_half(pc) == 0xAFFE:
                             # bra to itself: a deliberate halt, which changes nothing; compared on arrival.
                             cut = ("at", pc, 0)
                         elif status == "trap":
@@ -1209,7 +1274,11 @@ def main():
     if crashed:
         print("  functions whose lifted code crashed the harness: " + " ".join(f"{f:08x}" for f in sorted(crashed)))
     print("  trials by input repairs: " + ", ".join(f"{k if k < 4 else '4+'}: {repaired[k]}" for k in sorted(repaired)))
-    return 1 if failed else 0
+    # A run that tested nothing (a harness crashing on every case, say) isn't a pass.
+    if not failed and passed + passed_cut == 0:
+        print("  nothing was tested conclusively: check the harness and QEMU")
+        return 1
+    return 1 if failed or crashed else 0
 
 
 if __name__ == "__main__":

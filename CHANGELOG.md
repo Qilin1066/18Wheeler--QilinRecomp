@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+- In widescreen cab view, the rear-view picture stays inside the mirror frame.
+
+- Android: changing the system's language, text direction or font size while the game is open no longer ends it (SDL can't take its activity being made again, and quit); and the game asks a TV for its low-latency game mode.
+- Android: tapping Play twice quickly no longer ends the game as it starts (a second game screen made SDL end the process); the app's screen is brought up to date whenever you come back to it.
+- Android: Play with no controller or keyboard connected says so first (the game has no touch controls), with "Play anyway".
+- Android: the screen stays on while the disc is copied or the game is built, so the device doesn't sleep and send the app to the background part way.
+- Android: the game is built faster on the phone: its files are compiled several at a time (up to four, as many as half the cores and the free memory allow) instead of one by one, and a failure stops the others at once.
+- Android: the app's instructions and the README say the GDI or CUE files need a folder of their own: Android doesn't let an app choose the Download folder itself.
+- Android: changing the system language, font size or display size while the disc copies or the game builds no longer restarts the app's screen, which forgot the work in progress and offered the buttons again.
+- Android: the app has an icon on the home screen (the desktop launcher's); it showed Android's generic robot.
+- Android: an error that ends the game (the wrong disc, a missing Vulkan driver, a stop in the game) is shown in a message before the game closes, as on iPad; the game just closed and returned to the app's first screen.
+- Another release's disc whose IP.BIN gives no region is started on a European PAL console, as the port's own build, instead of a European console with an NTSC picture (`wheeler::console_for_areas`, tested in `wheeler_game_test`).
+- `wheeler --version` and `wheeler --help` answer on standard output and exit 0, as `qilin`'s do; taken as a disc's path, they opened the log, moving the last run's to `wheeler.old.log`, only to stop on a file not found.
+- README: an Android section (what the APK needs, choosing the disc, building on the device, updates, where saves are and that uninstalling deletes them); the development switches `QILIN_PROGRESS` and `QILIN_CLOCK` are listed.
+- The smoke runner (`tools/check/run_smoke.ps1`) passes an extracted disc folder whose path ends in a backslash correctly (the game got `D:\disc"` and didn't find it).
+- RecompLauncher: the game is given its data folder as `WHEELER_SAVE_DIR` (`--save-env`), which it reads before `QILIN_SAVE_DIR`, so a `WHEELER_SAVE_DIR` set on the computer no longer sends a RecompLauncher game's saves and settings elsewhere.
+- The Windows download can no longer ship a cut-off `README.txt`: a mistake in its template now stops the packaging, as on Linux and macOS (the error was lost in a pipe).
+- Release notes link to the changelog (they named the file, `CHANGELOG.md`, without a link) and say what the Android APK needs (Android 13 on 64-bit ARM, Vulkan 1.3, a controller).
+
+- Differential test (`tools/difftest`): it is now 18 Wheeler's. It had Metropolis Street Racer's code range (`MSR.BIN`'s end of code, `0x8C0EE744`, inside 18 Wheeler's code), and both machines ran the functions start-up copies to `0x8C004000` (the interrupt entry among them) over zeros instead of the copy; a function there read the wrong end of the file when the test looked for an `rts ; nop` to point repaired calls at. Both machines now hold the copy, its uncached alias counts as the same code, input repair leaves both code ranges alone, and another program than the European `1ST_READ.BIN` is refused. The harness takes the end of code from `difftest.py` and no longer treats the RAM between the copy and the program as code.
+- Differential test: functions right in any floating-point mode are tried in other modes again (none were: 2,212 of this game's), a mode stop no longer counts as reading FPSCR (219 functions had their status-bit differences let through), and a run that tested nothing, or crashed the harness, fails (Metropolis Street Racer's fixes). Missing QEMU, a missing harness, a `--gen` folder that isn't `qilin lift`'s output and an `--only`/`--list` address that isn't a lifted function are said at once, before QEMU starts. It runs on Windows: the harness's results are read through a thread (Windows' `select` takes only sockets) and QEMU's memory dump is named with forward slashes. New test: `difftest_test` (no QEMU or game needed).
+- `tools/check/verify_arm.py` strips only each operation's own suffixes from objdump's names, so the sound CPU's decoder reading `ldrb`, `ldrh` or `strb` as `ldr`/`str` is caught (Metropolis Street Racer's fix).
+- Release notes: when the macOS download's workflow creates the release first, the notes list every download, as the Windows and Linux workflows' do, instead of only the Mac's steps.
+- The Android APK's runtime is built with `QILIN_BRINGUP` off, the flags the phone compiles the lifted code with, so a build folder configured with it on can't ship an APK whose two halves disagree.
+
 ## [0.2.2] - 2026-12-18
 
 - The Android release workflow can execute the Java regression checks on its Linux runner. This update includes the disc import fixes listed under 0.2.1.

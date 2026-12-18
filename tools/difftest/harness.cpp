@@ -2,11 +2,13 @@
 // difftest.py and reports what they did, for comparison with the original
 // code run under QEMU.
 //
-//   qilin_difftest <MSR.BIN>      cases on stdin, results on stdout
+//   qilin_difftest <1ST_READ.BIN> <code end, hex>   cases on stdin, results on stdout
 //
 // Guest memory is the Dreamcast's RAM (16 MiB at 0x8C000000) holding the
-// program at 0x8C010000, as in the QEMU run; anything else stops with a
-// memory fault (checked memory). All integers are little-endian u32.
+// program at 0x8C010000, with its start-up's copy (KnownBuild::startup_copy,
+// 0x8C004000 for 18 Wheeler) in place, as in the QEMU run; anything else
+// stops with a memory fault (checked memory). Stores into the program's code,
+// 0x8C010000 up to the code end difftest.py gives (its CODE_END), stop too. All integers are little-endian u32.
 // A case whose fn is 0xFFFFFFFF asks for an instruction's model instead: op, FPSCR (1 fipr: FVm then FVn;
 // 2 ftrv: XMTRX then FVn; 3 fsca: FPUL; 4 fsrra: FRn), its inputs; the reply is 4 words.
 //   case:   fn, r0..r15, pr, gbr, mach, macl, t, s, q, m, fpul, fpscr, fr[0][0..15], fr[1][0..15],
@@ -20,10 +22,13 @@
 //           sr, vbr, ssr, spc, rbank[0..7],
 //           the hardware accesses: count, count x (pc, addr, size | 0x100 for a store, value),
 //           then the changed 32-byte blocks of RAM: count, count x (addr, 32 bytes)
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <print>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 #if defined(_WIN32)
@@ -61,8 +66,12 @@ void write_u32(uint32_t v) { std::fwrite(&v, 4, 1, stdout); }
 constexpr uint32_t kEvaluate = 0xFFFFFFFFu;
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        std::println(stderr, "usage: qilin_difftest <MSR.BIN>");
+    uint32_t code_end = 0;
+    const std::string_view end_text = argc == 3 ? argv[2] : "";
+    const auto parsed = std::from_chars(end_text.data(), end_text.data() + end_text.size(), code_end, 16);
+    if (argc != 3 || end_text.empty() || parsed.ec != std::errc() || parsed.ptr != end_text.data() + end_text.size() ||
+        code_end <= kBootFileAddress || code_end > kRamBase + kRamSize) {
+        std::println(stderr, "usage: qilin_difftest <1ST_READ.BIN> <code end, hex: where the program's code ends>");
         return 2;
     }
     const auto boot = BootFile::load(argv[1]);
@@ -82,8 +91,14 @@ int main(int argc, char** argv) {
     rt::g_regions[0] = {kRamBase, kRamBase + kRamSize};
     rt::g_region_count = 1;
     rt::g_hw_replay = true;
-    // MSR.BIN's game code (its data starts at 0x8C0EE744; the libraries after it mix code and data).
-    rt::g_code = {boot->base(), 0x8C0EE744};
+    // The program's code, as difftest.py has it (its CODE_END): loaded at 0x8C010000 (not boot->base(),
+    // which is the start-up copy's destination when there is one; the gap between is the game's RAM).
+    // (One range: stores into the copy itself, 0x8C004000-0x8C006060, aren't stopped.)
+    if (code_end > boot->end()) {
+        std::println(stderr, "qilin_difftest: the code end {:08x} is past the program's end {:08x}", code_end, boot->end());
+        return 2;
+    }
+    rt::g_code = {kBootFileAddress, code_end};
 
     std::vector<uint8_t> baseline(kRamSize, 0), initial(kRamSize);
     std::memcpy(baseline.data() + (boot->base() - kRamBase), boot->image().data(), boot->image().size());

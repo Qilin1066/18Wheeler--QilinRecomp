@@ -51,7 +51,8 @@ public final class LauncherActivity extends Activity {
         status.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(status);
         TextView instruction = new TextView(this);
         instruction.setText("Choose your own disc of 18 Wheeler: a CHD file, or a folder holding "
-            + "its GDI or CUE file and the track files. The European disc is the one checked: another "
+            + "its GDI or CUE file and the track files (a folder of their own: Android doesn't let an app "
+            + "open Download itself). The European disc is the one checked: another "
             + "release is built unchecked and may stop early. Then build the game on this device. "
             + "Connect a game controller to play.");
         instruction.setPadding(0, 8, 0, 12); view.addView(instruction);
@@ -65,7 +66,14 @@ public final class LauncherActivity extends Activity {
         chooseFolder.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT_FOLDER));
         play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
         play.setOnClickListener(v -> {
-            if (DeviceBuild.ready(this)) startActivity(new Intent(this, GameActivity.class));
+            if (DeviceBuild.ready(this)) {
+                if (hasController()) startGame();
+                else new AlertDialog.Builder(this).setTitle("No controller connected")
+                    .setMessage("The game is played with a game controller (or a keyboard): there are no touch "
+                        + "controls. Connect one by Bluetooth or USB first.")
+                    .setPositiveButton("Play anyway", (dialog, which) -> startGame())
+                    .setNegativeButton("Cancel", null).show();
+            }
             else buildGame();
         });
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
@@ -80,6 +88,29 @@ public final class LauncherActivity extends Activity {
         // CI's check of the toolchain in an emulator (a debug APK only): see DeviceBuild.selfTest.
         // Once per launch: not again when the activity is recreated (a rotation, say).
         if (BuildConfig.DEBUG && state == null && getIntent().getBooleanExtra("qilin.selftest", false)) selfTest();
+    }
+    private void startGame() {
+        // Once: a second tap before the game's screen came up started a second game activity,
+        // which SDL refuses by ending the process, the first game with it.
+        play.setEnabled(false);
+        startActivity(new Intent(this, GameActivity.class));
+    }
+    // A game controller, or a full keyboard, connected now.
+    private static boolean hasController() {
+        for (int id : android.view.InputDevice.getDeviceIds()) {
+            android.view.InputDevice device = android.view.InputDevice.getDevice(id);
+            if (device == null || device.isVirtual()) continue;
+            int sources = device.getSources();
+            if ((sources & android.view.InputDevice.SOURCE_GAMEPAD) == android.view.InputDevice.SOURCE_GAMEPAD
+                || (sources & android.view.InputDevice.SOURCE_JOYSTICK) == android.view.InputDevice.SOURCE_JOYSTICK
+                || device.getKeyboardType() == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC) return true;
+        }
+        return false;
+    }
+    // Back from the game (or from elsewhere): Play again, and what's there now.
+    @Override protected void onResume() {
+        super.onResume();
+        update();
     }
     private void selfTest() {
         copying = true; update();
@@ -112,6 +143,10 @@ public final class LauncherActivity extends Activity {
     }
     private void update() {
         choose.setEnabled(!copying); chooseFolder.setEnabled(!copying); log.setEnabled(!copying);
+        // The screen stays on while a copy or a build runs (minutes): the screen going off sent the
+        // app to the background, where Android may stop it part way.
+        if (copying) getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (copying) { play.setEnabled(false); return; }
         boolean supported = hasVulkan13();
         boolean imported = discFile(this).isFile();

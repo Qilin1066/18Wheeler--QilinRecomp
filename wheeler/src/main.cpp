@@ -50,6 +50,7 @@
 
 #if defined(__ANDROID__)
 #include <SDL3/SDL_main.h>
+#include <SDL3/SDL_messagebox.h>
 #endif
 
 #if defined(QILIN_IOS)
@@ -74,6 +75,18 @@ constexpr uint32_t kGameEntry = 0x0C020000u;
 constexpr uint32_t kGameStackTop = 0x0D000000u;
 
 struct BootHandoff {};
+
+#if defined(__ANDROID__)
+// Android: no launcher watches the game's process, as the desktops' does (it shows the errors
+// log's last lines), and stderr goes nowhere, so a fatal error or a stop closed the game with
+// no word: back to the app's first screen as if nothing had happened. Said in a message box,
+// pointing to the log, before the process ends.
+void show_android(const char* text) {
+    std::string shown = text;
+    shown += "\n\nThe app's \"Save troubleshooting log\" saves the details to send with a report.";
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "18 Wheeler", shown.c_str(), nullptr);
+}
+#endif
 
 // The game's image and IP.BIN in RAM, and RAM above the image cleared, as on a first start. Low
 // RAM below the image (the boot ROM's vectors and SYSINFO) is the console's and stays.
@@ -191,13 +204,24 @@ int run(int argc, char** argv) {
     argv = command_line.values();
     // A wrong command line opens no log (that would move the last run's to <game>.old.log):
     // the build line and the usage to stderr.
-    if (argc != 2) {
-        std::fprintf(stderr,
-                     "%s\nusage: wheeler <disc image (.cue, .gdi or .chd), or a folder of the extracted disc>\n",
+    // --version and --help answer on stdout and exit 0, as qilin's do: taken as a disc's path, they
+    // opened the log (moving the last run's to wheeler.old.log) only to stop on a file not found.
+    if (argc == 2 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-V") == 0)) {
+        std::printf("%s\n", dreamcast::program::build_line());
+        return 0;
+    }
+    const bool help = argc == 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0);
+    if (argc != 2 || help) {
+        std::fprintf(help ? stdout : stderr,
+                     "%s\nusage: wheeler <disc image (.cue, .gdi or .chd), or a folder of the extracted disc>\n"
+                     "       wheeler --version | --help\n",
                      dreamcast::program::build_line());
-        return 1;
+        return help ? 0 : 1;
     }
     dreamcast::program::open_log();
+#if defined(__ANDROID__)
+    rt::on_fatal(show_android);
+#endif
     dreamcast::program::report_crashes();
     dreamcast::program::run_above_background();
     // The host layer's fatal errors (Vulkan, SDL, the sound device) end the game as its own do.
@@ -263,15 +287,12 @@ int run(int argc, char** argv) {
     if (disc.image) cd_audio.emplace(*disc.image);
     dreamcast::map_aica(cd_audio ? &*cd_audio : nullptr);
     // The console the disc is for: the build's (a retail European console, Europe and PAL, for the
-    // European disc); an unchecked build's from IP.BIN's areas (Europe alone: PAL).
+    // European disc); an unchecked build's from IP.BIN's areas (game_places.hpp's console_for_areas).
     if (places) {
         shinobi::set_bios_region(places->console_area, places->console_broadcast);
     } else {
-        const std::string areas = ip ? ip->area_symbols : std::string();
-        const bool europe_only = areas.find('E') != std::string::npos && areas.find('U') == std::string::npos &&
-                                 areas.find('J') == std::string::npos;
-        shinobi::set_bios_region(europe_only ? '2' : areas.find('U') != std::string::npos ? '1' : areas.find('J') != std::string::npos ? '0' : '2',
-                                 europe_only ? '1' : '0');
+        const wheeler::ConsoleRegion region = wheeler::console_for_areas(ip ? std::string_view(ip->area_symbols) : std::string_view());
+        shinobi::set_bios_region(region.area, region.broadcast);
     }
     shinobi::install_bios(*disc.drive);
     if (places) wheeler::install_console_settings(*places);
@@ -317,6 +338,8 @@ int run(int argc, char** argv) {
         }
 #if defined(QILIN_IOS)
         qilin::host::ios::show_fatal("The game reached something this port doesn't do yet.");
+#elif defined(__ANDROID__)
+        show_android("The game reached something this port doesn't do yet, and has stopped.");
 #endif
         return 2;
     }

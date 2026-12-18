@@ -48,7 +48,7 @@ build_apk() {
     cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
         -DANDROID_ABI="$abi" -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
-        -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON
+        -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON -DQILIN_BRINGUP=OFF  # the flags DeviceRecipe compiles the lifted code with
     # shellcheck disable=SC2086
     cmake --build "$build" --target $kit_targets --parallel "$(nproc)"
     rm -rf "$stage/licences-$abi"

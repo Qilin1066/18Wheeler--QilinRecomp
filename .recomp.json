@@ -13,7 +13,9 @@
   "targets": [
     "Windows",
     "Linux",
-    "macOS"
+    "macOS",
+    "iOS",
+    "Android"
   ],
   "maintainers": [
     {

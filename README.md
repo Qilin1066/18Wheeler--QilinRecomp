@@ -26,13 +26,23 @@ The CI and player-kit scripts target Windows x64, Linux x64 and ARM64, macOS Int
 
 ## Playing
 
-Each release has a download for Windows, Linux (x86-64 and ARM64) and macOS on the [Releases](https://github.com/Qilin1066/18Wheeler--QilinRecomp/releases) page: `18Wheeler--QilinRecomp-X.Y.Z-windows-x64.zip`, `-linux-x86_64.tar.gz`, `-linux-arm64.tar.gz` and `-macos.dmg`. None of them holds anything from the game.
+Each release has a download for Windows, Linux (x86-64 and ARM64), macOS and Android ([below](#android)) on the [Releases](https://github.com/Qilin1066/18Wheeler--QilinRecomp/releases) page: `18Wheeler--QilinRecomp-X.Y.Z-windows-x64.zip`, `-linux-x86_64.tar.gz`, `-linux-arm64.tar.gz` and `-macos.dmg`. None of them holds anything from the game.
 
 1. Unzip it (on a Mac, open the disk image and drag the app onto Applications), then double-click **Play 18 Wheeler**.
 2. Choose your disc: its `.cue` (with the `.bin` tracks beside it), its `.gdi` or its `.chd`, or drag it onto the window.
 3. The first start builds the game from it, once (a few minutes on a desktop PC). After that, **Play** starts it straight away.
 
 The download's `README.txt` has the details: what each system needs (Vulkan 1.3 above all), where the logs, saves and settings go, updates, and the first-start warnings Windows and macOS show for unsigned programs.
+
+### Android
+
+Each release also has `18Wheeler--QilinRecomp-X.Y.Z-android.apk`, which builds the game on the phone or tablet from your own disc, with no PC. It needs Android 13 or newer, a 64-bit ARM processor and a Vulkan 1.3 driver (the app says so if the device has none), and a game controller to play: there are no touch controls.
+
+1. Install the APK (Android asks you to allow installs from the browser or file manager you opened it with).
+2. Open **18 Wheeler** and choose your disc: **Choose game (CHD file)** for a `.chd`, or **Choose a GDI or CUE folder** for the folder holding a `.gdi` or `.cue` and its track files (only the sheet and the tracks it names are copied; put them in a folder of their own, since Android doesn't let an app choose the Download folder itself). The app copies it into its own storage, so the device needs room for the image, and more for the build.
+3. Tap **Build game**, and keep the app on screen until it says **Ready to play** (the screen stays on meanwhile): the first build compiles the whole game on the device and takes a while. Then **Play**.
+
+Each release is signed with the same key, so a new APK installs over the one before, keeping your disc and saves (it then builds the game again for the new version); the earlier preview APK must be uninstalled first. Your saves and settings are in the app's own storage, which Android doesn't back up: uninstalling the app deletes them. If something goes wrong, **Save troubleshooting log** saves the game's logs and the build's in one file to send with a report.
 
 ## Build and run
 
@@ -54,9 +64,11 @@ cmake --build build-game --config Release --parallel 2 --target wheeler
 build-game/wheeler "/path/to/disc.cue"
 ```
 
-With Visual Studio, the executables are `build/Release/qilin.exe` and `build-game/Release/wheeler.exe`. Use `QILIN_HEADLESS=1` to trace startup without a window. `-DQILIN_BRINGUP=ON` records the guest instruction at each tracked memory access for stop reports. The game writes `wheeler.log` in its data folder (`%LOCALAPPDATA%\qilin\wheeler`, `~/Library/Application Support/qilin/wheeler` or `$XDG_DATA_HOME/qilin/wheeler`) and keeps the run before as `wheeler.old.log`: attach both when reporting a problem.
+For another region's or version's disc (`qilin identify` says it is built unchecked), add `--unchecked` to both `qilin lift` and `qilin armlift`, as the launcher does (`tools/game.conf`); without it they refuse a boot program the port doesn't know. With Visual Studio, the executables are `build/Release/qilin.exe` and `build-game/Release/wheeler.exe`. Use `QILIN_HEADLESS=1` to trace startup without a window. `-DQILIN_BRINGUP=ON` records the guest instruction at each tracked memory access for stop reports. The game writes `wheeler.log` in its data folder (`%LOCALAPPDATA%\qilin\wheeler`, `~/Library/Application Support/qilin/wheeler` or `$XDG_DATA_HOME/qilin/wheeler`) and keeps the run before as `wheeler.old.log`: attach both when reporting a problem.
 
 Other CMake options: `-DQILIN_SANITIZE=address,undefined` (GCC and Clang) builds everything with those sanitizers, as CI's `linux-x64-asan-ubsan` job does; `-DQILIN_HOST=OFF` leaves out SDL3, Vulkan and the game (CI's ThreadSanitizer job builds `dreamcast_clock_test` so); `-DQILIN_PLAYER_KIT=ON` builds the downloads' `libwheeler_kit.a` and `build-flags.txt` (`tools/player-kit`); `-DQILIN_WATCH=ON` (with `QILIN_GEN_DIR` and `QILIN_BRINGUP`) enables the `QILIN_WATCH` switch below.
+
+The differential test runs lifted functions against the original code under QEMU (`qemu-system-sh4`, run as a tool; Linux or Windows) and compares everything they leave behind: build `qilin_difftest` in the game's build (`--target qilin_difftest`), then `python3 tools/difftest/difftest.py --harness build-game/qilin_difftest --bin disc/1ST_READ.BIN --gen gen` (`--only <address>` for one function, `--limit`, `--shuffle`, `--report out.json`). It knows only the European `1ST_READ.BIN`; its docstring says what it compares and what it can't.
 
 Keep `disc/` and `gen/` local. The player kit uses the same extraction and lift commands for both processors, then compiles the generated sources on the player's computer.
 
@@ -99,6 +111,8 @@ Development switches, read at start-up. Those marked *set* are on when the varia
 | `QILIN_PRESENT_STATS` | Log presentation counts and timeouts every 10 seconds, not only when something timed out. |
 | `QILIN_SOUND_STATS` | Log the sound queue's statistics every 10 seconds, not only when the sound ran dry or dropped. |
 | `QILIN_RENDER_STATS` | Log every 600 renders where a render's time goes: building the scene, waiting for the previous render's GPU work, recording, the GPU's own time (timestamps), and the longest gap between renders. |
+| `QILIN_PROGRESS` | Every five seconds of guest time, write how many pictures the game has shown to stderr (and, in a `-DQILIN_BRINGUP` build, the instruction it is at), so a run that shows nothing still says whether the game is running. |
+| `QILIN_CLOCK=2000-11-30T12:00:00` | Start the console's clock at that local date and time and run it with guest time instead of the computer's clock, so a scripted run sees the same date and time every time. |
 | `QILIN_PRIORITY=normal` | Windows: keep the process at normal priority instead of above normal. |
 | `QILIN_SORT_BY_TRIANGLE` (*set*) | Sort the translucent list by triangle instead of per pixel. |
 | `QILIN_NO_DYNAMIC_BLEND` | Do not use `VK_EXT_extended_dynamic_state3` blend state, for a driver that misbehaves with it. |

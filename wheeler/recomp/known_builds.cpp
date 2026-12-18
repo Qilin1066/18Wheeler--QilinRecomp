@@ -91,6 +91,12 @@ const wheeler::GamePlaces* wheeler::game_places(std::string_view sha256) {
     return nullptr;
 }
 
+wheeler::ConsoleRegion wheeler::console_for_areas(std::string_view areas) {
+    if (areas.find('U') != std::string_view::npos) return {'1', '0'};
+    if (areas.find('J') != std::string_view::npos) return {'0', '0'};
+    return {'2', '1'};  // Europe alone, or areas that can't be read
+}
+
 namespace qilin {
 
 std::span<const SupportedDisc> supported_discs() {
