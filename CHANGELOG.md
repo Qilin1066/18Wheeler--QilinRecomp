@@ -10,6 +10,7 @@
 - Android: an error that ends the game (the wrong disc, a missing Vulkan driver, a stop in the game) is shown in a message before the game closes, as on iPad; the game just closed and returned to the app's first screen.
 - README: an Android section (what the APK needs, choosing the disc, building on the device, updates, where saves are and that uninstalling deletes them); the development switches `QILIN_PROGRESS` and `QILIN_CLOCK` are listed.
 - The smoke runner (`tools/check/run_smoke.ps1`) passes an extracted disc folder whose path ends in a backslash correctly (the game got `D:\disc"` and didn't find it).
+- Release notes link to the changelog (they named the file, `CHANGELOG.md`, without a link) and say what the Android APK needs (Android 13 on 64-bit ARM, Vulkan 1.3, a controller).
 - CI: the Android APK's version is checked against `CMakeLists.txt` on a release tag, as the other downloads' are, and the launcher's Java is compiled and its new test (`tools/player-kit/android/tests`) run before the APK is built.
 
 ## [0.2.0] - 2026-12-17
