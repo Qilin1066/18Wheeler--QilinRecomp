@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "bios.hpp"
 #include "bootfile.hpp"
 #include "cfg.hpp"
 #include "arm/decoder.hpp"
@@ -1415,6 +1416,15 @@ void test_lifter_floating_point() {
     CHECK(unknown.code.contains("switch (c.fpscr >> 19 & 5u) { case 0u: { c.fr[0][2] = rt::fadd(c.fr[0][2], c.fr[0][1]); } break; "));
     CHECK(unknown.code.contains("case 5u: { "));  // double precision, bank 1
     CHECK(unknown.dynamic && !unknown.keeps_mode);
+    // Defined in one precision only: the other's case stops, not the single-precision code run
+    // for PR = 1. lds r4,fpscr ; fmac fr0,fr1,fr2 ; fcnvsd fpul,dr2 ; rts ; nop
+    // mov r4,r4 ; rts ; nop: nothing, not a self-assignment (Clang's -Wself-assign under -Werror).
+    const LiftResult self_move = lift({0x6443, 0x000B, 0x0009});
+    CHECK(self_move.ok && self_move.code.contains("; /* mov of a register to itself */") && !self_move.code.contains("r4 = r4;"));
+    const LiftResult one_precision = lift({0x446A, 0xF21E, 0xF2AD, 0x000B, 0x0009});
+    CHECK(one_precision.ok && one_precision.dynamic);
+    CHECK(one_precision.code.contains("case 0u: { c.fr[0][2] = rt::fmac(c.fr[0][0], c.fr[0][1], c.fr[0][2]); } break; case 1u: { rt::fp_mode_stop("));
+    CHECK(one_precision.code.contains("case 0u: { rt::fp_mode_stop(") && one_precision.code.contains("rt::fcnvsd(c.fpul)"));
     // Returning in another mode is no longer a refusal: fschg ; rts ; nop is lifted as it is, and
     // marked for indirect callers to check.
     const LiftResult leak = lift({0xF3FD, 0x000B, 0x0009});
@@ -1852,6 +1862,10 @@ void test_gdrom() {
         t1.pop_back();
         write_file(dir / "disc (Track 1).bin", t1);
         CHECK(!GdRom::open(dir / "disc.cue").has_value());
+        // An empty one (a failed copy): said so, not "isn't a whole number of sectors".
+        write_file(dir / "disc (Track 1).bin", std::vector<uint8_t>{});
+        const auto empty = GdRom::open(dir / "disc.cue");
+        CHECK(!empty.has_value() && empty.error().contains("empty (0 bytes)"));
         write_file(dir / "disc (Track 1).bin", raw_track(nullptr, 0, 4));
     }
     // A raw sector whose header says it belongs elsewhere: the layout is wrong, so stop.
@@ -2025,6 +2039,12 @@ void test_identify() {
     const SupportedDisc by_product[] = {{"Fixture (USA)", "T-00000", "V1.000", "1ST_READ.BIN", zero, "ANOTHER GAME", ""}};
     const Identity by_number = identify(cue, "Fixture (USA)", by_product);
     CHECK(by_number.code == 0 && !by_number.checked && by_number.message.contains("please report it, with the game's message"));
+    // The known build's own release (product number and version) with another program: a damaged
+    // or modified dump, said so, still built unchecked.
+    const SupportedDisc same_release[] = {{"Fixture (USA)", "T-00000", "V1.002", "1ST_READ.BIN", zero, "ANOTHER GAME", ""}};
+    const Identity modified = identify(cue, "Fixture (USA)", same_release);
+    CHECK(modified.code == 0 && !modified.checked && modified.message.contains("the release this port is made for") &&
+          modified.message.contains("damaged or modified") && modified.message.contains(sha) && modified.message.contains(zero));
     // Wanted is another game: what this one is, exit 3.
     const SupportedDisc two_games[] = {{"Other Game (Europe)", "T-99999", "V2.010", "1ST_READ.BIN", zero, "", ""}, by_title[0]};
     const Identity elsewise = identify(cue, "Other Game (Europe)", two_games);
@@ -2045,6 +2065,10 @@ void test_identify() {
     CHECK(to_json(quoted) == "{\"ok\": true, \"title\": \"Fixture (World)\", \"id\": \"T-00000\", \"version\": \"1.002\", "
                              "\"message\": \"a \\\"quote\\\"\\\\ and\\na line\", \"checked\": true}\n");
     CHECK(to_json(Identity{}).starts_with("{\"ok\": false, "));
+    // Text that isn't UTF-8 (a Latin-1 name, a truncated sequence, a surrogate) as U+FFFD; UTF-8 kept.
+    Identity latin = right;
+    latin.message = "Acc\xE8s \xC3\xA9 \xED\xA0\x80 \xE4\xBF";
+    CHECK(to_json(latin).contains("\"message\": \"Acc\xEF\xBF\xBDs \xC3\xA9 \xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD \xEF\xBF\xBD\xEF\xBF\xBD\""));
 
     // Unreadable: the program's sectors say they are elsewhere; a missing
     // track; a missing file; a folder; a file that isn't a disc image (with a
@@ -2369,6 +2393,20 @@ void test_arm_lifter_jumps() {
         if (empty_lifter.functions().contains(0x00))
             CHECK(empty_lifter.emit(empty_lifter.functions().at(0x00)).contains("rt::stop(rt::Stop::Undefined, 0x00000000u, 0xe8900000u);  // an empty register list"));
     }
+    // str r0,[r0],#4 stores r0 as it was before the write-back; ldr pc,[r1] jumps to a word address.
+    {
+        qilin::arm::Image stores;
+        for (const uint32_t w : {0xE4800004u, 0xE591F000u})
+            for (int k = 0; k < 4; ++k) stores.bytes.push_back(static_cast<uint8_t>(w >> (8 * k)));
+        qilin::arm::ArmLifter stores_lifter(stores);
+        stores_lifter.run();
+        CHECK(stores_lifter.functions().contains(0x00));
+        if (stores_lifter.functions().contains(0x00)) {
+            const std::string stored = stores_lifter.emit(stores_lifter.functions().at(0x00));
+            CHECK(stored.contains("const uint32_t v = c.r[0]; c.r[0] = base + off; rt::str(a, v);"));
+            CHECK(stored.contains("rt::ldr(a) & ~3u"));
+        }
+    }
 }
 
 // The font served in place of the boot ROM's: the scaling, and the layout the game's library reads.
@@ -2405,7 +2443,9 @@ void test_romfont() {
 
 void test_folder_drive() {
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / "qilin_folder_drive_test";
+    // Named for the program, as the other tests' folders are: under one fixed name, 18 Wheeler's
+    // tests (the same file) run at the same time removed this one's folder under it.
+    const fs::path dir = fs::temp_directory_path() / (std::string("qilin_") + rt::app_name() + "_folder_drive_test");
     fs::remove_all(dir);
     fs::create_directories(dir / "sub");
     const auto write = [](const fs::path& p, const std::string& text) { std::ofstream(p, std::ios::binary) << text; };
@@ -2525,7 +2565,7 @@ void test_folder_drive() {
     CHECK(drive && drive->read(45000, s) && s[0] == 'i');
     drive.reset();
     fs::remove(dir / "DISC.JSON");
-    const fs::path outer = dir.parent_path() / "qilin_folder_drive_test_outer";
+    const fs::path outer = dir.parent_path() / (std::string("qilin_") + rt::app_name() + "_folder_drive_test_outer");
     fs::remove_all(outer);
     fs::create_directories(outer);
     fs::rename(dir, outer / "disc");
@@ -2739,6 +2779,107 @@ void test_ldtlb_hook() {
     rt::g_load_tlb = nullptr;
 }
 
+// The boot ROM's GD-ROM calls (shinobi/src/bios.cpp) on the synthetic disc: a stream through
+// calls 1, 6 and 7 with one DMA end a piece; a zero-byte piece and one past the end failing; a
+// stream ended by a new one still answered; a DMA read; the high-density area's table of
+// contents; and restart_bios forgetting every request.
+void test_gdrom_calls() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / (std::string("qilin_") + rt::app_name() + "_gdrom_calls");
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    SyntheticDisc s;
+    write_file(dir / "disc (Track 1).bin", raw_track(nullptr, 0, 4));
+    write_file(dir / "disc (Track 2).bin", std::vector<uint8_t>(size_t(6) * 2352, 0x11));
+    write_file(dir / "disc (Track 3).bin", raw_track(s.at(45000), 45000, SyntheticDisc::kTrack3Sectors));
+    write_file(dir / "disc (Track 4).bin", std::vector<uint8_t>(size_t(SyntheticDisc::kTrack4Sectors) * 2352, 0x22));
+    write_file(dir / "disc (Track 5).bin", raw_track(s.at(45050), 45050, SyntheticDisc::kTrack5Sectors));
+    write_file(dir / "disc.cue", kCue);
+    auto image = GdRom::open(dir / "disc.cue");
+    CHECK(image.has_value());
+    rt::GuestMemory memory;
+    CHECK(memory.ok());
+    if (!image || !memory.ok()) return;
+    auto drive = shinobi::Drive::of_image(std::move(*image));
+    uint8_t* const saved = rt::g_mem;
+    rt::g_mem = memory.base();
+    shinobi::install_bios(*drive);
+    static unsigned events = 0;
+    events = 0;
+    shinobi::set_bus_event([](rt::Context&, uint32_t event) {
+        if (event == 0xA40u) ++events;
+    });
+    constexpr uint32_t kParams = 0x8C100000u, kStatus = 0x8C100100u, kBuffer = 0x8C110000u;
+    const auto call = [](uint32_t n, uint32_t r4, uint32_t r5) {
+        rt::Context c;
+        c.r[4] = r4, c.r[5] = r5, c.r[6] = 0, c.r[7] = n;
+        rt::call_guest(c, rt::ld32(0x8C0000BCu));  // through the vector, as the game calls it
+        return c.r[0];
+    };
+    const auto stops = [&](uint32_t n, uint32_t r4, uint32_t r5) {
+        try {
+            call(n, r4, r5);
+        } catch (const rt::Stop&) {
+            return true;
+        }
+        return false;
+    };
+    constexpr uint32_t kFailed = 0xFFFFFFFFu;
+    // A stream of three sectors from 45000 (frame address + 150).
+    rt::st32(kParams, 45000 + 150), rt::st32(kParams + 4, 3);
+    const uint32_t id = call(0, 28, kParams);
+    CHECK(id != 0 && call(1, id, kStatus) == 3);  // opened, not yet asked about
+    rt::st32(kParams, kBuffer), rt::st32(kParams + 4, 4096);
+    CHECK(call(6, id, kParams) == 0 && events == 1);
+    CHECK(std::memcmp(rt::g_mem + kBuffer, s.at(45000), 4096) == 0);
+    CHECK(call(7, id, kStatus) == 0 && rt::ld32(kStatus) == 2048);
+    CHECK(call(1, id, kStatus) == 1 && rt::ld32(kStatus + 8) == 4096);  // in progress
+    rt::st32(kParams + 4, 0);
+    CHECK(call(6, id, kParams) == kFailed && events == 1);  // nothing asked for: no DMA end
+    rt::st32(kParams + 4, 4096);
+    CHECK(call(6, id, kParams) == kFailed && events == 1);  // more than is left
+    // A new stream ends this one; calls naming the old one are answered as for an ended stream.
+    rt::st32(kParams, 45003 + 150), rt::st32(kParams + 4, 1);
+    const uint32_t next = call(0, 28, kParams);
+    CHECK(next != id);
+    rt::st32(kParams, kBuffer), rt::st32(kParams + 4, 2048);
+    CHECK(call(6, id, kParams) == kFailed);
+    CHECK(call(7, id, kStatus) == 0 && rt::ld32(kStatus) == 0);
+    CHECK(call(1, id, kStatus) == 2 && rt::ld32(kStatus + 8) == 4096);
+    CHECK(call(6, next, kParams) == 0 && events == 2 && std::memcmp(rt::g_mem + kBuffer, s.at(45003), 2048) == 0);
+    CHECK(call(1, next, kStatus) == 2 && rt::ld32(kStatus + 8) == 2048);
+    // A DMA read: done as sent, its end raised, its bytes reported.
+    rt::st32(kParams, 45001 + 150), rt::st32(kParams + 4, 2), rt::st32(kParams + 8, kBuffer), rt::st32(kParams + 12, 0);
+    const uint32_t read = call(0, 17, kParams);
+    CHECK(events == 3 && std::memcmp(rt::g_mem + kBuffer, s.at(45001), 4096) == 0);
+    CHECK(call(1, read, kStatus) == 2 && rt::ld32(kStatus + 8) == 4096);
+    // The high-density area's table of contents: each track's control, adr 1 and frame address;
+    // the first and last tracks; the lead-out.
+    rt::st32(kParams, 1), rt::st32(kParams + 4, kBuffer);
+    call(0, 19, kParams);
+    using shinobi::DriveTrack;
+    const DriveTrack* first = nullptr;
+    const DriveTrack* last = nullptr;
+    const auto tracks = drive->tracks();
+    for (const DriveTrack& t : tracks) {
+        const uint32_t want = t.high_density ? (t.data ? 0x41000000u : 0x01000000u) | (t.start + 150) : 0xFFFFFFFFu;
+        CHECK(rt::ld32(kBuffer + 4 * (t.number - 1)) == want);
+        if (t.high_density && !first) first = &t;
+        if (t.high_density) last = &t;
+    }
+    CHECK(first && last && rt::ld32(kBuffer + 4 * 99) == (0x41000000u | first->number << 16));
+    CHECK(last && rt::ld32(kBuffer + 4 * 100) == (0x41000000u | last->number << 16));
+    CHECK(last && rt::ld32(kBuffer + 4 * 101) == (0x41000000u | (last->end() + 150)));
+    // A program start: no request, stream or DMA end carries over.
+    shinobi::restart_bios();
+    CHECK(stops(7, next, kStatus) && stops(1, read, kStatus));
+    shinobi::set_bus_event(nullptr);
+    rt::unmap_all();
+    rt::g_mem = saved;
+    drive.reset();
+    fs::remove_all(dir);
+}
+
 // What only this game's port has: <game>/src/game_tests.inc, which gives test_game.
 #include "game_tests.inc"
 
@@ -2758,6 +2899,7 @@ int main() {
     test_lifter_floating_point();
     test_gdrom();
     test_identify();
+    test_gdrom_calls();
     test_nonlocal_return();
     test_guest_threads();
     test_folder_drive();
