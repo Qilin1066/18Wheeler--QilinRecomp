@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-18
+
 - Android: a CUE sheet saved with a byte order mark (as some Windows editors save it) no longer loses its first track when its folder is chosen, which left the game without its data track. A sheet naming one track twice in different case no longer fails the copy.
 - Android imports CUE and GDI sheets with UTF-16 byte order marks and accepts track files in subfolders. The imported sheet uses the precise spelling of the copied files.
 - Android checks the byte counts of imported disc sheets, tracks and CHDs when the file provider reports their sizes. An incomplete import keeps the disc already installed.
