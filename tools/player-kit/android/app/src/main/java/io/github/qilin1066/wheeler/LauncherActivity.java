@@ -142,6 +142,10 @@ public final class LauncherActivity extends Activity {
     }
     private void update() {
         choose.setEnabled(!copying); chooseFolder.setEnabled(!copying); log.setEnabled(!copying);
+        // The screen stays on while a copy or a build runs (minutes): the screen going off sent the
+        // app to the background, where Android may stop it part way.
+        if (copying) getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (copying) { play.setEnabled(false); return; }
         boolean supported = hasVulkan13();
         boolean imported = discFile(this).isFile();

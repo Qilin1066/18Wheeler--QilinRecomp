@@ -40,7 +40,7 @@ Each release also has `18Wheeler--QilinRecomp-X.Y.Z-android.apk`, which builds t
 
 1. Install the APK (Android asks you to allow installs from the browser or file manager you opened it with).
 2. Open **18 Wheeler** and choose your disc: **Choose game (CHD file)** for a `.chd`, or **Choose a GDI or CUE folder** for the folder holding a `.gdi` or `.cue` and its track files (only the sheet and the tracks it names are copied). The app copies it into its own storage, so the device needs room for the image, and more for the build.
-3. Tap **Build game**, and keep the app on screen until it says **Ready to play**: the first build compiles the whole game on the device and takes a while. Then **Play**.
+3. Tap **Build game**, and keep the app on screen until it says **Ready to play** (the screen stays on meanwhile): the first build compiles the whole game on the device and takes a while. Then **Play**.
 
 Each release is signed with the same key, so a new APK installs over the one before, keeping your disc and saves (it then builds the game again for the new version); the earlier preview APK must be uninstalled first. Your saves and settings are in the app's own storage, which Android doesn't back up: uninstalling the app deletes them. If something goes wrong, **Save troubleshooting log** saves the game's logs and the build's in one file to send with a report.
 
