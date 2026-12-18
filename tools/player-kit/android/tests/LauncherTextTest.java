@@ -2,7 +2,8 @@ package io.github.qilin1066.wheeler;
 
 // The APK launcher's plain-Java parts, without a device (check-java.sh): the track files a disc
 // sheet names (DiscSet.tracks), which file in the chosen folder is a track (DiscSet.named), the
-// free-space check (DiscSet.requireSpace) and the words of its messages (Report).
+// free-space check (DiscSet.requireSpace), how many files are compiled at once
+// (DeviceBuild.compileWorkers) and the words of its messages (Report).
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -40,6 +41,13 @@ public final class LauncherTextTest {
         check("Can't read \"x.chd\": it\u2019s not a CHD.".equals(Report.identifyMessage(identify)), "identify message: " + Report.identifyMessage(identify));
         check(Report.identifyMessage("Disc check\nno answer\n") == null, "no identify answer");
         check(Report.identifyMessage("{\"ok\": false, \"message\": \"cut") == null, "a cut answer");
+        final long gb = 1L << 30;
+        check(DeviceBuild.compileWorkers(8 * gb, gb / 2, 8, 40) == 4, "8 cores, 8 GB free: four at once");
+        check(DeviceBuild.compileWorkers(3 * gb, gb / 2, 8, 40) == 1, "little memory: one");
+        check(DeviceBuild.compileWorkers(4 * gb, gb / 2, 8, 40) == 2, "some memory: two");
+        check(DeviceBuild.compileWorkers(16 * gb, gb / 2, 2, 40) == 1, "two cores: one");
+        check(DeviceBuild.compileWorkers(0, 0, 8, 40) == 1, "nothing known: one");
+        check(DeviceBuild.compileWorkers(16 * gb, gb / 2, 8, 2) == 2, "two files: two");
         File log = File.createTempFile("build", ".log");
         try (Writer w = new FileWriter(log, StandardCharsets.UTF_8)) { for (int i = 1; i <= 20; ++i) w.write("line " + i + "\n\n"); }
         String tail = Report.lastLines(log, 3);
