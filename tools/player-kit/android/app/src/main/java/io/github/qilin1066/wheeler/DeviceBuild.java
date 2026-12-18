@@ -165,7 +165,20 @@ final class DeviceBuild {
     }
 
     static void checkDisc(Context context, File disc) throws IOException, InterruptedException {
-        DeviceRecipe.checkDisc(context, work(context), disc);
+        try {
+            DeviceRecipe.checkDisc(context, work(context), disc);
+        } catch (IOException e) {
+            // The check's own answer (the wrong game, which release is needed, an unreadable
+            // image), not "Disc check failed (3). See the build log."
+            String said = null;
+            try {
+                said = Report.identifyMessage(new String(Files.readAllBytes(log(context).toPath()), StandardCharsets.UTF_8));
+            } catch (IOException unreadable) {
+                e.addSuppressed(unreadable);
+            }
+            if (said == null) throw e;
+            throw new IOException(said, e);
+        }
     }
 
     interface LockedOperation {

@@ -31,4 +31,34 @@ final class Report {
             return "";
         }
     }
+
+    // What `qilin identify --json` said of a disc it refused (its last answer in the log's text):
+    // the words the desktop launcher shows ("This disc isn't a version this download knows..."),
+    // or null if there's no answer there.
+    static String identifyMessage(String log) {
+        String[] lines = log.split("\\r?\\n");
+        for (int i = lines.length - 1; i >= 0; --i) {
+            String line = lines[i].trim();
+            if (!line.startsWith("{\"ok\":")) continue;
+            int at = line.indexOf("\"message\": \"");
+            if (at < 0) return null;
+            StringBuilder text = new StringBuilder();
+            for (int k = at + 12; k < line.length(); ++k) {
+                char c = line.charAt(k);
+                if (c == '"') return text.length() > 0 ? text.toString() : null;
+                if (c != '\\' || k + 1 >= line.length()) { text.append(c); continue; }
+                char e = line.charAt(++k);
+                if (e == 'u' && k + 4 < line.length()) {
+                    try {
+                        text.append((char) Integer.parseInt(line.substring(k + 1, k + 5), 16));
+                    } catch (NumberFormatException bad) {
+                        return null;
+                    }
+                    k += 4;
+                } else text.append(e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e);
+            }
+            return null;
+        }
+        return null;
+    }
 }

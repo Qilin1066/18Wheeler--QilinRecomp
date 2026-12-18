@@ -5,6 +5,7 @@
 - Android: a CUE sheet saved with a byte order mark (as some Windows editors save it) no longer loses its first track when its folder is chosen, which left the game without its data track. A sheet naming one track twice in different case no longer fails the copy.
 - Android: a folder that also holds other files with the same name, or a name with a slash (as cloud drives allow), can be chosen: only the disc's own files must be there once.
 - Android: a file chosen with "Choose game (CHD file)" that isn't a CHD is refused at once, from its first bytes, instead of after copying all of it.
+- Android: a disc the check refuses (another game, an unreadable image) is explained with the check's own words, as on the desktop ("This disc isn't a version this download knows..."), instead of "Disc check failed (3). See the build log."
 - Android: choosing a disc on a device without room for it says how much space is needed and how much is free, before copying, instead of failing part way with "ENOSPC".
 - Android: messages say what went wrong in words ("The folder has no .gdi, .cue or .chd disc image."), not as a Java exception ("java.io.IOException: ..."), and a failed build's message shows the last lines of the build log, the failing step's own error. A build or copy that ends after you've left the app's screen no longer closes the app.
 - Android: "Save troubleshooting log" saves the game's log, the run before's and the build's in one file; it saved only one of them, and not the game's after a failed rebuild.

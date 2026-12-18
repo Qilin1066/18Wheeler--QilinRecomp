@@ -35,6 +35,11 @@ public final class LauncherTextTest {
         check(DiscSet.isChd("MComprHD\0\0\0\u007c".getBytes(StandardCharsets.ISO_8859_1)), "chd header");
         check(!DiscSet.isChd("FILE \"a".getBytes(StandardCharsets.ISO_8859_1)), "a cue isn't a chd");
         check(!DiscSet.isChd(new byte[3]), "a short file isn't a chd");
+        String identify = "Disc check\n{\"ok\": false, \"title\": \"\", \"id\": \"\", \"version\": \"\", \"message\": "
+            + "\"Can't read \\\"x.chd\\\": it\\u2019s not a CHD.\", \"checked\": true}\n";
+        check("Can't read \"x.chd\": it\u2019s not a CHD.".equals(Report.identifyMessage(identify)), "identify message: " + Report.identifyMessage(identify));
+        check(Report.identifyMessage("Disc check\nno answer\n") == null, "no identify answer");
+        check(Report.identifyMessage("{\"ok\": false, \"message\": \"cut") == null, "a cut answer");
         File log = File.createTempFile("build", ".log");
         try (Writer w = new FileWriter(log, StandardCharsets.UTF_8)) { for (int i = 1; i <= 20; ++i) w.write("line " + i + "\n\n"); }
         String tail = Report.lastLines(log, 3);
