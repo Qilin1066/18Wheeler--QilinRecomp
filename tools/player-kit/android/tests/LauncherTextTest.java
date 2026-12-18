@@ -64,6 +64,17 @@ public final class LauncherTextTest {
         check(DiscSet.isChd("MComprHD\0\0\0\u007c".getBytes(StandardCharsets.ISO_8859_1)), "chd header");
         check(!DiscSet.isChd("FILE \"a".getBytes(StandardCharsets.ISO_8859_1)), "a cue isn't a chd");
         check(!DiscSet.isChd(new byte[3]), "a short file isn't a chd");
+        DiscSet.requireCompleteCopy("unknown-size.chd", -1, 8192);
+        DiscSet.requireCompleteCopy("complete.bin", 4704, 4704);
+        for (long bytesRead : List.of(2352L, 7056L)) {
+            try {
+                DiscSet.requireCompleteCopy("Track 3.bin", 4704, bytesRead);
+                check(false, "refuse incomplete or changed track");
+            } catch (IOException e) {
+                check(e.getMessage().contains("Track 3.bin") && e.getMessage().contains("4704")
+                    && e.getMessage().contains(Long.toString(bytesRead)), "copy failure identifies the track and byte counts");
+            }
+        }
         String identify = "Disc check\n{\"ok\": false, \"title\": \"\", \"id\": \"\", \"version\": \"\", \"message\": "
             + "\"Can't read \\\"x.chd\\\": it\\u2019s not a CHD.\", \"checked\": true}\n";
         check("Can't read \"x.chd\": it\u2019s not a CHD.".equals(Report.identifyMessage(identify)), "identify message: " + Report.identifyMessage(identify));

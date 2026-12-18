@@ -60,7 +60,7 @@ final class DiscSet {
 
     // The track files a GDI or CUE sheet names.
     static List<String> tracks(InputStream sheet, boolean gdi) throws IOException {
-        return tracks(readSheet(sheet), gdi);
+        return tracks(readSheet(sheet, "disc sheet", -1), gdi);
     }
 
     private static List<String> tracks(String sheet, boolean gdi) throws IOException {
@@ -95,9 +95,10 @@ final class DiscSet {
     }
 
     // Match the native disc reader's size limit and accept the same Unicode byte order marks.
-    private static String readSheet(InputStream sheet) throws IOException {
+    private static String readSheet(InputStream sheet, String name, long expected) throws IOException {
         byte[] bytes = sheet.readNBytes(MAX_SHEET_BYTES + 1);
         if (bytes.length > MAX_SHEET_BYTES) throw new IOException("The disc sheet is too large.");
+        requireCompleteCopy(name, expected, bytes.length);
         Charset encoding = StandardCharsets.UTF_8;
         if (bytes.length >= 2) {
             int prefix = (Byte.toUnsignedInt(bytes[0]) << 8) | Byte.toUnsignedInt(bytes[1]);
@@ -145,6 +146,12 @@ final class DiscSet {
 
     private static long megabytes(long bytes) { return (bytes + (1L << 20) - 1) >> 20; }
 
+    static void requireCompleteCopy(String name, long expected, long copied) throws IOException {
+        if (expected >= 0 && copied != expected)
+            throw new IOException("The disc file " + name + " was incomplete or changed. Expected " + expected
+                + " bytes and read " + copied + ". Make the file available offline, then import it again.");
+    }
+
     // The one entry of that name (exactly, or else without regard to case, as gdrom.cpp opens a
     // track); null if there's none; an error if more than one would do.
     static DocumentTree.Entry named(List<DocumentTree.Entry> files, String name) throws IOException {
@@ -180,7 +187,7 @@ final class DiscSet {
         if (!name.endsWith(".chd")) {
             String text;
             try (InputStream in = open(resolver, tree, sheet)) {
-                text = readSheet(in);
+                text = readSheet(in, sheet.name, sheet.size);
             }
             boolean gdi = name.endsWith(".gdi");
             Map<String, String> replacements = new LinkedHashMap<>();
@@ -203,7 +210,9 @@ final class DiscSet {
             DocumentTree.Entry entry = track.getValue();
             File destination = new File(target, track.getKey());
             Files.createDirectories(destination.getParentFile().toPath());
-            try (InputStream in = entry == sheet && sheetData != null ? new ByteArrayInputStream(sheetData) : open(resolver, tree, entry);
+            boolean rewritten = entry == sheet && sheetData != null;
+            long start = copied;
+            try (InputStream in = rewritten ? new ByteArrayInputStream(sheetData) : open(resolver, tree, entry);
                  OutputStream out = Files.newOutputStream(destination.toPath(),
                      StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
                 for (int n; (n = in.read(buffer)) != -1;) {
@@ -213,6 +222,7 @@ final class DiscSet {
                     if (copied / (8 << 20) != before) progress.accept(copied);
                 }
             }
+            if (!rewritten) requireCompleteCopy(track.getKey(), entry.size, copied - start);
         }
         return copied;
     }
