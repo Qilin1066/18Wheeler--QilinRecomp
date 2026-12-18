@@ -190,7 +190,14 @@ public final class LauncherActivity extends Activity {
                         try (InputStream in = getContentResolver().openInputStream(uri);
                              OutputStream out = new FileOutputStream(temporary)) {
                             if (in == null) throw new java.io.IOException("Cannot open the selected file.");
-                            byte[] buffer = new byte[1024 * 1024]; int n; long copied = 0, shown = -1;
+                            // Its first bytes before the rest: another kind of file is refused at
+                            // once, not after copying all of it (a gigabyte of .bin, say).
+                            byte[] magic = in.readNBytes(8);
+                            if (!DiscSet.isChd(magic))
+                                throw new java.io.IOException("That file isn't a CHD disc image. For a GDI or CUE disc, "
+                                    + "use \"Choose a GDI or CUE folder\" and pick the folder holding it and its track files.");
+                            out.write(magic);
+                            byte[] buffer = new byte[1024 * 1024]; int n; long copied = magic.length, shown = -1;
                             while ((n = in.read(buffer)) != -1) {
                                 out.write(buffer, 0, n); copied += n;
                                 long mb = copied / (1024 * 1024);
@@ -199,12 +206,6 @@ public final class LauncherActivity extends Activity {
                                     runOnUiThread(() -> status.setText("Preparing your game… " + mb + " MB copied"));
                                 }
                             }
-                        }
-                        byte[] magic = new byte[8];
-                        try (InputStream head = new FileInputStream(temporary)) {
-                            if (head.read(magic) != 8 || !new String(magic, java.nio.charset.StandardCharsets.US_ASCII).equals("MComprHD"))
-                                throw new java.io.IOException("That file isn't a CHD disc image. For a GDI or CUE disc, "
-                                    + "use \"Choose a GDI or CUE folder\" and pick the folder holding it and its track files.");
                         }
                         if (DeviceBuild.installed(this)) DeviceBuild.checkDisc(this, temporary);
                     });
