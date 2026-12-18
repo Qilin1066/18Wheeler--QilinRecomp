@@ -20,6 +20,17 @@ public final class LauncherTextTest {
         String gdi = "3\n1 0 4 2352 track01.bin 0\n2 600 0 2352 \"track 02.raw\" 0\n3 45000 4 2352 track03.bin 0\n";
         check(tracks(gdi, true).equals(List.of("track01.bin", "track 02.raw", "track03.bin")), "gdi");
         check(tracks("\uFEFF" + gdi, true).equals(List.of("track01.bin", "track 02.raw", "track03.bin")), "gdi with BOM");
+        String unicodeCue = "\uFEFFFILE \"Piste \u00e9t\u00e9.bin\" BINARY\r\n";
+        check(DiscSet.tracks(new ByteArrayInputStream(unicodeCue.getBytes(StandardCharsets.UTF_16LE)), false)
+            .equals(List.of("Piste \u00e9t\u00e9.bin")), "UTF-16 little-endian CUE keeps the track name");
+        check(DiscSet.tracks(new ByteArrayInputStream(("\uFEFF" + gdi).getBytes(StandardCharsets.UTF_16BE)), true)
+            .equals(List.of("track01.bin", "track 02.raw", "track03.bin")), "UTF-16 big-endian GDI keeps all tracks");
+        try {
+            DiscSet.tracks(new ByteArrayInputStream(new byte[] {(byte) 0xff, (byte) 0xfe, 'F'}), false);
+            check(false, "refuse truncated UTF-16");
+        } catch (IOException e) {
+            check(e.getMessage().contains("UTF-16"), "truncation identifies the encoding");
+        }
         check(tracks("FILE .\\Tracks\\Data Track.bin BINARY\n", false).equals(List.of("Tracks/Data Track.bin")),
             "cue: relative Windows track path with unquoted spaces");
         check(tracks("1\n1 45000 4 2352 tracks/track 03.bin 0\n", true).equals(List.of("tracks/track 03.bin")),
