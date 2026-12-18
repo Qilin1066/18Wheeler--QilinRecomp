@@ -20,6 +20,18 @@ public final class LauncherTextTest {
         String gdi = "3\n1 0 4 2352 track01.bin 0\n2 600 0 2352 \"track 02.raw\" 0\n3 45000 4 2352 track03.bin 0\n";
         check(tracks(gdi, true).equals(List.of("track01.bin", "track 02.raw", "track03.bin")), "gdi");
         check(tracks("\uFEFF" + gdi, true).equals(List.of("track01.bin", "track 02.raw", "track03.bin")), "gdi with BOM");
+        check(tracks("FILE .\\Tracks\\Data Track.bin BINARY\n", false).equals(List.of("Tracks/Data Track.bin")),
+            "cue: relative Windows track path with unquoted spaces");
+        check(tracks("1\n1 45000 4 2352 tracks/track 03.bin 0\n", true).equals(List.of("tracks/track 03.bin")),
+            "gdi: relative track path with unquoted spaces");
+        for (String path : List.of("../track.bin", "tracks/../track.bin", "/track.bin", "C:\\track.bin")) {
+            try {
+                tracks("FILE \"" + path + "\" BINARY\n", false);
+                check(false, "refuse track path outside the chosen tree: " + path);
+            } catch (IOException e) {
+                check(e.getMessage().contains(path), "refusal names the track: " + path);
+            }
+        }
         DocumentTree.Entry x = new DocumentTree.Entry("1", "Track01.bin", false, 10), y = new DocumentTree.Entry("2", "track01.bin", false, 10),
             z = new DocumentTree.Entry("3", "notes.txt", false, 1), z2 = new DocumentTree.Entry("4", "notes.txt", false, 1);
         check(DiscSet.named(List.of(x, z, z2), "Track01.bin") == x, "exact");
