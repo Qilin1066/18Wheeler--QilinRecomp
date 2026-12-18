@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+- Android: a CUE sheet saved with a byte order mark (as some Windows editors save it) no longer loses its first track when its folder is chosen, which left the game without its data track. A sheet naming one track twice in different case no longer fails the copy.
+- Android: a folder that also holds other files with the same name, or a name with a slash (as cloud drives allow), can be chosen: only the disc's own files must be there once.
+- Android: choosing a disc on a device without room for it says how much space is needed and how much is free, before copying, instead of failing part way with "ENOSPC".
+- Android: messages say what went wrong in words ("The folder has no .gdi, .cue or .chd disc image."), not as a Java exception ("java.io.IOException: ..."), and a failed build's message shows the last lines of the build log, the failing step's own error. A build or copy that ends after you've left the app's screen no longer closes the app.
+- Android: "Save troubleshooting log" saves the game's log, the run before's and the build's in one file; it saved only one of them, and not the game's after a failed rebuild.
+- Android: an error that ends the game (the wrong disc, a missing Vulkan driver, a stop in the game) is shown in a message before the game closes, as on iPad; the game just closed and returned to the app's first screen.
+- README: an Android section (what the APK needs, choosing the disc, building on the device, updates, where saves are and that uninstalling deletes them); the development switches `QILIN_PROGRESS` and `QILIN_CLOCK` are listed.
+- The smoke runner (`tools/check/run_smoke.ps1`) passes an extracted disc folder whose path ends in a backslash correctly (the game got `D:\disc"` and didn't find it).
+- CI: the Android APK's version is checked against `CMakeLists.txt` on a release tag, as the other downloads' are, and the launcher's Java is compiled and its new test (`tools/player-kit/android/tests`) run before the APK is built.
+
 ## [0.2.0] - 2026-12-17
 
 - Another region's or version's disc of the game (its bootstrap names 18 Wheeler) is now taken by the launcher: `qilin identify` answers it as "a release of the game this port hasn't been checked with, so it is built unchecked" (exit 0, `"checked": false`) with its title, product, version, `1ST_READ.BIN`'s and IP.BIN's SHA-256 and where to report it, instead of refusing it; the download's steps (desktop and Android) pass `--unchecked` to `qilin lift` and `qilin armlift`, which the European build ignores. Its saves go to the same memory card as the European disc's. README "Your disc" has a new "Other versions" paragraph.

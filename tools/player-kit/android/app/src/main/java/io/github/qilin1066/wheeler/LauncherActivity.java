@@ -70,9 +70,9 @@ public final class LauncherActivity extends Activity {
         });
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> {
-            if (!logFile().isFile()) { message("No log yet", "Build or start the game first."); return; }
+            if (logFiles().isEmpty()) { message("No log yet", "Build or start the game first."); return; }
             startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
-                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, logFile().getName()), EXPORT_LOG);
+                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, "wheeler-troubleshooting.log"), EXPORT_LOG);
         });
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
@@ -99,10 +99,16 @@ public final class LauncherActivity extends Activity {
             runOnUiThread(() -> { copying = false; update(); status.setText(shown); });
         }, "self-test").start();
     }
-    private File logFile() {
-        File game = new File(getFilesDir(), "qilin/wheeler/wheeler.log");
-        return !DeviceBuild.installed(this) || game.isFile() && DeviceBuild.ready(this)
-            ? game : DeviceBuild.log(this);
+    // Every log there is, the newest game's first: the game's (and the run's before, which a crash
+    // leaves the real error in once the game has been started again) and the build's. One of
+    // them was saved before, the game's only once a build was ready, and a failed run after a
+    // build left its cause in the other.
+    private java.util.List<File> logFiles() {
+        java.util.List<File> found = new java.util.ArrayList<>();
+        File folder = new File(getFilesDir(), "qilin/wheeler");
+        for (File f : new File[] { new File(folder, "wheeler.log"), new File(folder, "wheeler.old.log"), DeviceBuild.log(this) })
+            if (f.isFile()) found.add(f);
+        return found;
     }
     private void update() {
         choose.setEnabled(!copying); chooseFolder.setEnabled(!copying); log.setEnabled(!copying);
@@ -124,16 +130,30 @@ public final class LauncherActivity extends Activity {
                 DeviceBuild.build(this, value -> runOnUiThread(() -> status.setText(value)));
                 runOnUiThread(() -> { copying = false; update(); });
             } catch (Exception e) {
+                String text = Report.describe(e) + Report.lastLines(DeviceBuild.log(this), 8);
                 runOnUiThread(() -> {
                     copying = false;
                     update();
-                    message("Could not build the game", e.getMessage());
+                    message("Could not build the game", text);
                 });
             }
         }, "device-build").start();
     }
     private void message(String title, String text) {
+        // A copy or build ends on its own thread, perhaps after the player has left this screen:
+        // a dialog on a finished activity throws (BadTokenException) and stopped the app.
+        if (isFinishing() || isDestroyed()) return;
         new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show();
+    }
+    // The size of a chosen document, or -1 if its provider doesn't say.
+    private long documentSize(Uri uri) {
+        try (android.database.Cursor c = getContentResolver().query(uri,
+                new String[] { android.provider.OpenableColumns.SIZE }, null, null, null)) {
+            if (c != null && c.moveToFirst() && !c.isNull(0)) return c.getLong(0);
+        } catch (RuntimeException e) {
+            android.util.Log.w("QilinImport", "Cannot read the chosen file's size", e);
+        }
+        return -1;
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
@@ -154,6 +174,7 @@ public final class LauncherActivity extends Activity {
                     });
                 } else if (request == IMPORT) {
                     DeviceBuild.importImage(this, importDestination(this), "disc.importing", folder -> {
+                        DiscSet.requireSpace(folder, documentSize(uri));
                         if (!folder.mkdir()) throw new java.io.IOException("Cannot create the game folder.");
                         File temporary = new File(folder, "disc.chd");
                         try (InputStream in = getContentResolver().openInputStream(uri);
@@ -178,16 +199,26 @@ public final class LauncherActivity extends Activity {
                         if (DeviceBuild.installed(this)) DeviceBuild.checkDisc(this, temporary);
                     });
                 } else if (request == EXPORT_LOG) {
-                    try (InputStream in = new FileInputStream(logFile());
-                         OutputStream out = getContentResolver().openOutputStream(uri)) {
+                    try (OutputStream out = getContentResolver().openOutputStream(uri)) {
                         if (out == null) throw new java.io.IOException("Cannot write the log.");
                         byte[] buffer = new byte[65536]; int n;
-                        while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+                        for (File f : logFiles()) {
+                            out.write(("==== " + f.getName() + " ====\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                            try (InputStream in = new FileInputStream(f)) {
+                                while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+                            }
+                            out.write('\n');
+                        }
                     }
                 }
                 runOnUiThread(() -> { copying = false; update(); });
             } catch (Exception e) {
-                runOnUiThread(() -> { copying = false; update(); message("Could not complete the copy", e.toString()); });
+                String text = Report.describe(e);
+                runOnUiThread(() -> {
+                    copying = false;
+                    update();
+                    message(request == EXPORT_LOG ? "Could not save the log" : "Could not copy the disc", text);
+                });
             }
         }, "disc-copy").start();
     }

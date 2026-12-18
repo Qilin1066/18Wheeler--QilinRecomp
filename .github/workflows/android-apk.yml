@@ -66,10 +66,13 @@ jobs:
           echo "$ZSTD_LICENSE_SHA256  ../zstd-LICENSE" | sha256sum -c
           echo "ZSTD_LICENSE=$(cd .. && pwd)/zstd-LICENSE" >> "$GITHUB_ENV"
       - name: Version
+        # game-info.sh, as the other downloads' workflows: a release tag must be the version
+        # CMakeLists.txt gives (the APK's versionCode and the game's own), or the build stops.
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"
-          else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
+          version="$(sh tools/player-kit/game-info.sh version wheeler)"
           echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Check the launcher's Java
+        run: tools/player-kit/android/check-java.sh
       - name: Release key
         env:
           KEYSTORE_BASE64: ${{ secrets.QILIN_ANDROID_KEYSTORE }}

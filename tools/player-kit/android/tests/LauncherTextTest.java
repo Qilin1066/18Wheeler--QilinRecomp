@@ -1,0 +1,44 @@
+package io.github.qilin1066.wheeler;
+
+// The APK launcher's plain-Java parts, without a device (check-java.sh): the track files a disc
+// sheet names (DiscSet.tracks), which file in the chosen folder is a track (DiscSet.named), the
+// free-space check (DiscSet.requireSpace) and the words of its messages (Report).
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+public final class LauncherTextTest {
+    static int failures;
+    static void check(boolean ok, String what) { if (!ok) { System.out.println("FAIL " + what); ++failures; } }
+    static List<String> tracks(String text, boolean gdi) throws IOException {
+        return DiscSet.tracks(new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8)), gdi);
+    }
+    public static void main(String[] a) throws Exception {
+        String cue = "FILE \"Game (Track 1).bin\" BINARY\r\n  TRACK 01 MODE1/2352\r\nFILE \"Game (Track 2).bin\" BINARY\r\n";
+        check(tracks(cue, false).equals(List.of("Game (Track 1).bin", "Game (Track 2).bin")), "plain cue");
+        check(tracks("\uFEFF" + cue, false).equals(List.of("Game (Track 1).bin", "Game (Track 2).bin")), "cue with BOM keeps track 1: " + tracks("\uFEFF" + cue, false));
+        String gdi = "3\n1 0 4 2352 track01.bin 0\n2 600 0 2352 \"track 02.raw\" 0\n3 45000 4 2352 track03.bin 0\n";
+        check(tracks(gdi, true).equals(List.of("track01.bin", "track 02.raw", "track03.bin")), "gdi");
+        check(tracks("\uFEFF" + gdi, true).equals(List.of("track01.bin", "track 02.raw", "track03.bin")), "gdi with BOM");
+        DocumentTree.Entry x = new DocumentTree.Entry("1", "Track01.bin", false, 10), y = new DocumentTree.Entry("2", "track01.bin", false, 10),
+            z = new DocumentTree.Entry("3", "notes.txt", false, 1), z2 = new DocumentTree.Entry("4", "notes.txt", false, 1);
+        check(DiscSet.named(List.of(x, z, z2), "Track01.bin") == x, "exact");
+        check(DiscSet.named(List.of(x, z, z2), "TRACK01.BIN") == x, "folded");
+        check(DiscSet.named(List.of(x, y), "Track01.bin") == x, "exact wins over a fold");
+        check(DiscSet.named(List.of(z), "missing.bin") == null, "missing");
+        try { DiscSet.named(List.of(x, y), "TRACK01.BIN"); check(false, "ambiguous fold refused"); } catch (IOException e) { System.out.println("refused: " + e.getMessage()); }
+        try { DiscSet.named(List.of(z, z2), "notes.txt"); check(false, "duplicate refused"); } catch (IOException e) { System.out.println("refused: " + e.getMessage()); }
+        File here = new File(System.getProperty("java.io.tmpdir")).getAbsoluteFile();
+        DiscSet.requireSpace(new File(here, "not/yet/made"), 1 << 20);
+        try { DiscSet.requireSpace(here, Long.MAX_VALUE / 4); check(false, "space refused"); } catch (IOException e) { System.out.println("refused: " + e.getMessage()); }
+        check(Report.describe(new IOException("The folder has no disc.")).equals("The folder has no disc."), "describe message");
+        check(Report.describe(new NullPointerException()).equals("NullPointerException"), "describe no message");
+        File log = File.createTempFile("build", ".log");
+        try (Writer w = new FileWriter(log, StandardCharsets.UTF_8)) { for (int i = 1; i <= 20; ++i) w.write("line " + i + "\n\n"); }
+        String tail = Report.lastLines(log, 3);
+        check(tail.endsWith("line 18\nline 19\nline 20") && tail.contains("The build log ends:"), "last lines: " + tail);
+        check(Report.lastLines(new File(log.getPath() + ".none"), 3).isEmpty(), "no log");
+        log.delete();
+        System.out.println(failures == 0 ? "ALL OK" : failures + " FAILED");
+        System.exit(failures == 0 ? 0 : 1);
+    }
+}
