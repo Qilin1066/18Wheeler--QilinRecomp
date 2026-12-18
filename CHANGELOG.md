@@ -15,6 +15,7 @@
 - Android: the screen stays on while the disc is copied or the game is built, so the device doesn't sleep and send the app to the background part way.
 - Android: the game is built faster on the phone: its files are compiled several at a time (up to four, as many as half the cores and the free memory allow) instead of one by one, and a failure stops the others at once.
 - Android: the app's instructions and the README say the GDI or CUE files need a folder of their own: Android doesn't let an app choose the Download folder itself.
+- Android: changing the system language, font size or display size while the disc copies or the game builds no longer restarts the app's screen, which forgot the work in progress and offered the buttons again.
 - Android: the app has an icon on the home screen (the desktop launcher's); it showed Android's generic robot.
 - Android: an error that ends the game (the wrong disc, a missing Vulkan driver, a stop in the game) is shown in a message before the game closes, as on iPad; the game just closed and returned to the app's first screen.
 - Another release's disc whose IP.BIN gives no region is started on a European PAL console, as the port's own build, instead of a European console with an NTSC picture (`wheeler::console_for_areas`, tested in `wheeler_game_test`).
