@@ -20,6 +20,8 @@
 - `wheeler --version` and `wheeler --help` answer on standard output and exit 0, as `qilin`'s do; taken as a disc's path, they opened the log, moving the last run's to `wheeler.old.log`, only to stop on a file not found.
 - README: an Android section (what the APK needs, choosing the disc, building on the device, updates, where saves are and that uninstalling deletes them); the development switches `QILIN_PROGRESS` and `QILIN_CLOCK` are listed.
 - The smoke runner (`tools/check/run_smoke.ps1`) passes an extracted disc folder whose path ends in a backslash correctly (the game got `D:\disc"` and didn't find it).
+- RecompLauncher: the game is given its data folder as `WHEELER_SAVE_DIR` (`--save-env`), which it reads before `QILIN_SAVE_DIR`, so a `WHEELER_SAVE_DIR` set on the computer no longer sends a RecompLauncher game's saves and settings elsewhere.
+- The Windows download can no longer ship a cut-off `README.txt`: a mistake in its template now stops the packaging, as on Linux and macOS (the error was lost in a pipe).
 - Release notes link to the changelog (they named the file, `CHANGELOG.md`, without a link) and say what the Android APK needs (Android 13 on 64-bit ARM, Vulkan 1.3, a controller).
 - CI: the Android APK's version is checked against `CMakeLists.txt` on a release tag, as the other downloads' are, and the launcher's Java is compiled and its new test (`tools/player-kit/android/tests`) run before the APK is built.
 

@@ -28,7 +28,8 @@
       "18 Wheeler.app"
     ],
     "args": [
-      "--recomplauncher-play"
+      "--recomplauncher-play",
+      "--save-env=WHEELER_SAVE_DIR"
     ]
   },
   "prepare": {
@@ -39,6 +40,7 @@
     ],
     "args": [
       "--recomplauncher-prepare",
+      "--save-env=WHEELER_SAVE_DIR",
       "--disc=game:{input:game}"
     ],
     "label": "Build the recomp from your game files",
