@@ -34,6 +34,12 @@ public final class LauncherTextTest {
             "cue: relative Windows track path with unquoted spaces");
         check(tracks("1\n1 45000 4 2352 tracks/track 03.bin 0\n", true).equals(List.of("tracks/track 03.bin")),
             "gdi: relative track path with unquoted spaces");
+        String hiddenCue = "FILE \".tracks/PISTE ÉTÉ.BIN\" BINARY\r\n  TRACK 01 MODE1/2352\r\n";
+        check(DiscSet.rewriteTracks(hiddenCue, false, Map.of(".tracks/PISTE ÉTÉ.BIN", ".tracks/Piste été.bin"))
+            .equals("FILE \".tracks/Piste été.bin\" BINARY\n  TRACK 01 MODE1/2352\n"),
+            "copied CUE uses the provider's exact Unicode spelling inside hidden subdirectories");
+        check(DiscSet.rewriteTracks(gdi, true, Map.of("track 02.raw", "TRACK 02.RAW"))
+            .equals(gdi.replace("track 02.raw", "TRACK 02.RAW")), "rewriting GDI names preserves sector sizes and offsets");
         for (String path : List.of("../track.bin", "tracks/../track.bin", "/track.bin", "C:\\track.bin")) {
             try {
                 tracks("FILE \"" + path + "\" BINARY\n", false);

@@ -4,6 +4,7 @@ import android.content.ContentResolver;
 import android.net.Uri;
 import android.provider.DocumentsContract;
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -33,6 +34,8 @@ final class DiscSet {
 
     static final String[] SHEETS = { ".gdi", ".cue", ".chd" };
     private static final int MAX_SHEET_BYTES = 1024 * 1024;
+    private static final Pattern CUE_FILE = Pattern.compile("^\\s*FILE\\s+(?:\"([^\"]+)\"|([^\"]+?))\\s+(?:\"[^\"\\s]+\"|[^\"\\s]+)\\s*$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern GDI_TRACK = Pattern.compile("^\\s*\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+(?:\"([^\"]+)\"|([^\"]+?))\\s+\\d+\\s*$");
 
     static boolean isImage(String name) {
         String lower = name.toLowerCase(Locale.ROOT);
@@ -57,20 +60,38 @@ final class DiscSet {
 
     // The track files a GDI or CUE sheet names.
     static List<String> tracks(InputStream sheet, boolean gdi) throws IOException {
+        return tracks(readSheet(sheet), gdi);
+    }
+
+    private static List<String> tracks(String sheet, boolean gdi) throws IOException {
         Set<String> names = new LinkedHashSet<>();
-        Pattern cue = Pattern.compile("^\\s*FILE\\s+(?:\"([^\"]+)\"|([^\"]+?))\\s+(?:\"[^\"\\s]+\"|[^\"\\s]+)\\s*$", Pattern.CASE_INSENSITIVE);
-        Pattern gdiLine = Pattern.compile("^\\s*\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+(?:\"([^\"]+)\"|([^\"]+?))\\s+\\d+\\s*$");
-        BufferedReader reader = new BufferedReader(new StringReader(readSheet(sheet)));
+        Pattern pattern = gdi ? GDI_TRACK : CUE_FILE;
+        BufferedReader reader = new BufferedReader(new StringReader(sheet));
         boolean trackCount = gdi;
         for (String line; (line = reader.readLine()) != null;) {
             if (line.isBlank()) continue;
             if (trackCount) { trackCount = false; continue; }
-            Matcher m = (gdi ? gdiLine : cue).matcher(line);
+            Matcher m = pattern.matcher(line);
             if (!m.find()) continue;
             names.add(trackPath(m.group(1) != null ? m.group(1) : m.group(2)));
         }
         if (names.isEmpty()) throw new IOException("The disc sheet names no track files.");
         return new ArrayList<>(names);
+    }
+
+    // Use the copied files' exact spelling. The provider's Unicode case matching can find names
+    // that the native reader's ASCII fallback cannot open on Android's case-sensitive filesystem.
+    static String rewriteTracks(String sheet, boolean gdi, Map<String, String> paths) throws IOException {
+        Pattern pattern = gdi ? GDI_TRACK : CUE_FILE;
+        String[] lines = sheet.split("\\r\\n|\\r|\\n", -1);
+        for (int i = 0; i < lines.length; ++i) {
+            Matcher match = pattern.matcher(lines[i]);
+            if (!match.matches()) continue;
+            int group = match.group(1) != null ? 1 : 2;
+            String actual = paths.get(trackPath(match.group(group)));
+            if (actual != null) lines[i] = lines[i].substring(0, match.start(group)) + actual + lines[i].substring(match.end(group));
+        }
+        return String.join("\n", lines);
     }
 
     // Match the native disc reader's size limit and accept the same Unicode byte order marks.
@@ -143,9 +164,10 @@ final class DiscSet {
         String root = DocumentsContract.getTreeDocumentId(tree);
         // Leniently: only the disc's own files must be there once and copyable by name; anything
         // else in the folder (a cloud drive's duplicates, a name with a slash) is left alone.
-        List<DocumentTree.Entry> files = DocumentTree.children(resolver, tree, root, true, true);
+        List<DocumentTree.Entry> files = DocumentTree.children(resolver, tree, root, false, true);
         List<DocumentTree.Entry> sheets = new ArrayList<>();
-        for (DocumentTree.Entry entry : files) if (!entry.folder && isImage(entry.name)) sheets.add(entry);
+        for (DocumentTree.Entry entry : files)
+            if (!entry.folder && !entry.name.startsWith(".") && isImage(entry.name)) sheets.add(entry);
         if (sheets.isEmpty())
             throw new IOException("The folder has no .gdi, .cue or .chd disc image.");
         if (sheets.size() > 1)
@@ -154,15 +176,25 @@ final class DiscSet {
         Map<String, DocumentTree.Entry> copy = new LinkedHashMap<>();
         copy.put(sheet.name, sheet);
         String name = sheet.name.toLowerCase(Locale.ROOT);
+        byte[] sheetData = null;
         if (!name.endsWith(".chd")) {
+            String text;
             try (InputStream in = open(resolver, tree, sheet)) {
-                for (String track : tracks(in, name.endsWith(".gdi"))) {
-                    addTrack(resolver, tree, files, sheet.name, track, copy);
-                }
+                text = readSheet(in);
             }
+            boolean gdi = name.endsWith(".gdi");
+            Map<String, String> replacements = new LinkedHashMap<>();
+            for (String track : tracks(text, gdi)) {
+                String actual = addTrack(resolver, tree, files, sheet.name, track, copy);
+                if (!track.equals(actual)) replacements.put(track, actual);
+            }
+            if (!replacements.isEmpty()) text = rewriteTracks(text, gdi, replacements);
+            sheetData = text.getBytes(StandardCharsets.UTF_8);
+            if (sheetData.length > MAX_SHEET_BYTES) throw new IOException("The disc sheet is too large when saved as UTF-8.");
         }
         long total = 0;
-        for (DocumentTree.Entry entry : copy.values()) total += Math.max(entry.size, 0);
+        for (DocumentTree.Entry entry : copy.values())
+            total += entry == sheet && sheetData != null ? sheetData.length : Math.max(entry.size, 0);
         requireSpace(target, total);
         Files.createDirectory(target.toPath());
         byte[] buffer = new byte[1024 * 1024];
@@ -171,7 +203,7 @@ final class DiscSet {
             DocumentTree.Entry entry = track.getValue();
             File destination = new File(target, track.getKey());
             Files.createDirectories(destination.getParentFile().toPath());
-            try (InputStream in = open(resolver, tree, entry);
+            try (InputStream in = entry == sheet && sheetData != null ? new ByteArrayInputStream(sheetData) : open(resolver, tree, entry);
                  OutputStream out = Files.newOutputStream(destination.toPath(),
                      StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
                 for (int n; (n = in.read(buffer)) != -1;) {
@@ -185,8 +217,8 @@ final class DiscSet {
         return copied;
     }
 
-    private static void addTrack(ContentResolver resolver, Uri tree, List<DocumentTree.Entry> root,
-                                 String sheet, String track, Map<String, DocumentTree.Entry> copy) throws IOException {
+    private static String addTrack(ContentResolver resolver, Uri tree, List<DocumentTree.Entry> root,
+                                   String sheet, String track, Map<String, DocumentTree.Entry> copy) throws IOException {
         String[] components = track.split("/");
         List<String> actual = new ArrayList<>();
         List<DocumentTree.Entry> entries = root;
@@ -196,9 +228,10 @@ final class DiscSet {
             if (entry == null || entry.folder != directory)
                 throw new IOException(sheet + " needs " + track + ", which isn't in the folder.");
             actual.add(entry.name);
-            if (directory) entries = DocumentTree.children(resolver, tree, entry.id, true, true);
+            if (directory) entries = DocumentTree.children(resolver, tree, entry.id, false, true);
             else copy.putIfAbsent(String.join("/", actual), entry);
         }
+        return String.join("/", actual);
     }
 
     private static InputStream open(ContentResolver resolver, Uri tree, DocumentTree.Entry entry) throws IOException {
