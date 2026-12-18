@@ -209,7 +209,8 @@ public final class LauncherActivity extends Activity {
                     });
                 } else if (request == IMPORT) {
                     DeviceBuild.importImage(this, importDestination(this), "disc.importing", folder -> {
-                        DiscSet.requireSpace(folder, documentSize(uri));
+                        long expected = documentSize(uri);
+                        DiscSet.requireSpace(folder, expected);
                         if (!folder.mkdir()) throw new java.io.IOException("Cannot create the game folder.");
                         File temporary = new File(folder, "disc.chd");
                         try (InputStream in = getContentResolver().openInputStream(uri);
@@ -231,6 +232,7 @@ public final class LauncherActivity extends Activity {
                                     runOnUiThread(() -> status.setText("Preparing your game… " + mb + " MB copied"));
                                 }
                             }
+                            DiscSet.requireCompleteCopy("selected CHD", expected, copied);
                         }
                         if (DeviceBuild.installed(this)) DeviceBuild.checkDisc(this, temporary);
                     });
