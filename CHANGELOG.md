@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-18
+
 - In widescreen cab view, the rear-view picture stays inside the mirror frame.
 
 - Android: changing the system's language, text direction or font size while the game is open no longer ends it (SDL can't take its activity being made again, and quit); and the game asks a TV for its low-latency game mode.
