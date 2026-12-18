@@ -51,7 +51,8 @@ public final class LauncherActivity extends Activity {
         status.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(status);
         TextView instruction = new TextView(this);
         instruction.setText("Choose your own disc of 18 Wheeler: a CHD file, or a folder holding "
-            + "its GDI or CUE file and the track files. The European disc is the one checked: another "
+            + "its GDI or CUE file and the track files (a folder of their own: Android doesn't let an app "
+            + "open Download itself). The European disc is the one checked: another "
             + "release is built unchecked and may stop early. Then build the game on this device. "
             + "Connect a game controller to play.");
         instruction.setPadding(0, 8, 0, 12); view.addView(instruction);
