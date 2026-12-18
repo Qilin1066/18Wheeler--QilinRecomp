@@ -34,6 +34,11 @@ final class DiscSet {
         return false;
     }
 
+    // A CHD file's first eight bytes ("MComprHD", MAME's compressed hunks of data).
+    static boolean isChd(byte[] head) {
+        return head.length >= 8 && new String(head, 0, 8, StandardCharsets.US_ASCII).equals("MComprHD");
+    }
+
     // The disc in an imported folder: its one .gdi, .cue or .chd.
     static File image(File folder) {
         File[] files = folder.listFiles();

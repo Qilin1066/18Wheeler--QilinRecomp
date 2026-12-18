@@ -32,6 +32,9 @@ public final class LauncherTextTest {
         try { DiscSet.requireSpace(here, Long.MAX_VALUE / 4); check(false, "space refused"); } catch (IOException e) { System.out.println("refused: " + e.getMessage()); }
         check(Report.describe(new IOException("The folder has no disc.")).equals("The folder has no disc."), "describe message");
         check(Report.describe(new NullPointerException()).equals("NullPointerException"), "describe no message");
+        check(DiscSet.isChd("MComprHD\0\0\0\u007c".getBytes(StandardCharsets.ISO_8859_1)), "chd header");
+        check(!DiscSet.isChd("FILE \"a".getBytes(StandardCharsets.ISO_8859_1)), "a cue isn't a chd");
+        check(!DiscSet.isChd(new byte[3]), "a short file isn't a chd");
         File log = File.createTempFile("build", ".log");
         try (Writer w = new FileWriter(log, StandardCharsets.UTF_8)) { for (int i = 1; i <= 20; ++i) w.write("line " + i + "\n\n"); }
         String tail = Report.lastLines(log, 3);
