@@ -7,8 +7,11 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.StringReader;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
@@ -29,6 +32,7 @@ final class DiscSet {
     private DiscSet() {}
 
     static final String[] SHEETS = { ".gdi", ".cue", ".chd" };
+    private static final int MAX_SHEET_BYTES = 1024 * 1024;
 
     static boolean isImage(String name) {
         String lower = name.toLowerCase(Locale.ROOT);
@@ -56,20 +60,36 @@ final class DiscSet {
         Set<String> names = new LinkedHashSet<>();
         Pattern cue = Pattern.compile("^\\s*FILE\\s+(?:\"([^\"]+)\"|([^\"]+?))\\s+(?:\"[^\"\\s]+\"|[^\"\\s]+)\\s*$", Pattern.CASE_INSENSITIVE);
         Pattern gdiLine = Pattern.compile("^\\s*\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+(?:\"([^\"]+)\"|([^\"]+?))\\s+\\d+\\s*$");
-        BufferedReader reader = new BufferedReader(new InputStreamReader(sheet, StandardCharsets.UTF_8));
-        boolean first = true;
+        BufferedReader reader = new BufferedReader(new StringReader(readSheet(sheet)));
+        boolean trackCount = gdi;
         for (String line; (line = reader.readLine()) != null;) {
-            // A sheet saved with a byte order mark (Windows' editors write one): not part of its
-            // first line, whose FILE was otherwise missed, and track 1 with it (as gdrom.cpp reads it).
-            if (first && line.startsWith("\uFEFF")) line = line.substring(1);
-            if (gdi && first) { first = false; continue; }  // the track count
-            first = false;
+            if (line.isBlank()) continue;
+            if (trackCount) { trackCount = false; continue; }
             Matcher m = (gdi ? gdiLine : cue).matcher(line);
             if (!m.find()) continue;
             names.add(trackPath(m.group(1) != null ? m.group(1) : m.group(2)));
         }
         if (names.isEmpty()) throw new IOException("The disc sheet names no track files.");
         return new ArrayList<>(names);
+    }
+
+    // Match the native disc reader's size limit and accept the same Unicode byte order marks.
+    private static String readSheet(InputStream sheet) throws IOException {
+        byte[] bytes = sheet.readNBytes(MAX_SHEET_BYTES + 1);
+        if (bytes.length > MAX_SHEET_BYTES) throw new IOException("The disc sheet is too large.");
+        Charset encoding = StandardCharsets.UTF_8;
+        if (bytes.length >= 2) {
+            int prefix = (Byte.toUnsignedInt(bytes[0]) << 8) | Byte.toUnsignedInt(bytes[1]);
+            if (prefix == 0xfffe || prefix == 0xfeff) encoding = StandardCharsets.UTF_16;
+        }
+        String text;
+        try {
+            text = encoding.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+        } catch (CharacterCodingException error) {
+            throw new IOException("The disc sheet contains invalid " + encoding.name() + " text.", error);
+        }
+        if (text.indexOf('\0') >= 0) throw new IOException("The disc sheet contains a NUL character.");
+        return text.startsWith("\uFEFF") ? text.substring(1) : text;
     }
 
     // The Android picker grants the chosen tree. Accept its own subdirectories and the separators
