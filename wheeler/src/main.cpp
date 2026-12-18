@@ -204,11 +204,19 @@ int run(int argc, char** argv) {
     argv = command_line.values();
     // A wrong command line opens no log (that would move the last run's to <game>.old.log):
     // the build line and the usage to stderr.
-    if (argc != 2) {
-        std::fprintf(stderr,
-                     "%s\nusage: wheeler <disc image (.cue, .gdi or .chd), or a folder of the extracted disc>\n",
+    // --version and --help answer on stdout and exit 0, as qilin's do: taken as a disc's path, they
+    // opened the log (moving the last run's to wheeler.old.log) only to stop on a file not found.
+    if (argc == 2 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-V") == 0)) {
+        std::printf("%s\n", dreamcast::program::build_line());
+        return 0;
+    }
+    const bool help = argc == 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0);
+    if (argc != 2 || help) {
+        std::fprintf(help ? stdout : stderr,
+                     "%s\nusage: wheeler <disc image (.cue, .gdi or .chd), or a folder of the extracted disc>\n"
+                     "       wheeler --version | --help\n",
                      dreamcast::program::build_line());
-        return 1;
+        return help ? 0 : 1;
     }
     dreamcast::program::open_log();
 #if defined(__ANDROID__)
