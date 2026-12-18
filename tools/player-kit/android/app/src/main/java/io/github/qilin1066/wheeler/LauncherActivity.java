@@ -65,7 +65,12 @@ public final class LauncherActivity extends Activity {
         chooseFolder.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT_FOLDER));
         play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
         play.setOnClickListener(v -> {
-            if (DeviceBuild.ready(this)) startActivity(new Intent(this, GameActivity.class));
+            if (DeviceBuild.ready(this)) {
+                // Once: a second tap before the game's screen came up started a second game
+                // activity, which SDL refuses by ending the process, the first game with it.
+                play.setEnabled(false);
+                startActivity(new Intent(this, GameActivity.class));
+            }
             else buildGame();
         });
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
@@ -80,6 +85,11 @@ public final class LauncherActivity extends Activity {
         // CI's check of the toolchain in an emulator (a debug APK only): see DeviceBuild.selfTest.
         // Once per launch: not again when the activity is recreated (a rotation, say).
         if (BuildConfig.DEBUG && state == null && getIntent().getBooleanExtra("qilin.selftest", false)) selfTest();
+    }
+    // Back from the game (or from elsewhere): Play again, and what's there now.
+    @Override protected void onResume() {
+        super.onResume();
+        update();
     }
     private void selfTest() {
         copying = true; update();
