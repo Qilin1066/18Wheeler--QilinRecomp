@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-18
+
+- The Android release workflow can execute the Java regression checks on its Linux runner. This update includes the disc import fixes listed under 0.2.1.
+
 ## [0.2.1] - 2026-12-18
 
 - Android: a CUE sheet saved with a byte order mark (as some Windows editors save it) no longer loses its first track when its folder is chosen, which left the game without its data track. A sheet naming one track twice in different case no longer fails the copy.
