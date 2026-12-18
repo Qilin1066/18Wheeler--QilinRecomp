@@ -13,9 +13,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.LongConsumer;
 import java.util.regex.Matcher;
@@ -52,8 +54,8 @@ final class DiscSet {
     // The track files a GDI or CUE sheet names.
     static List<String> tracks(InputStream sheet, boolean gdi) throws IOException {
         Set<String> names = new LinkedHashSet<>();
-        Pattern cue = Pattern.compile("^\\s*FILE\\s+(?:\"([^\"]+)\"|(\\S+))", Pattern.CASE_INSENSITIVE);
-        Pattern gdiLine = Pattern.compile("^\\s*\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+(?:\"([^\"]+)\"|(\\S+))");
+        Pattern cue = Pattern.compile("^\\s*FILE\\s+(?:\"([^\"]+)\"|([^\"]+?))\\s+(?:\"[^\"\\s]+\"|[^\"\\s]+)\\s*$", Pattern.CASE_INSENSITIVE);
+        Pattern gdiLine = Pattern.compile("^\\s*\\d+\\s+\\d+\\s+\\d+\\s+\\d+\\s+(?:\"([^\"]+)\"|([^\"]+?))\\s+\\d+\\s*$");
         BufferedReader reader = new BufferedReader(new InputStreamReader(sheet, StandardCharsets.UTF_8));
         boolean first = true;
         for (String line; (line = reader.readLine()) != null;) {
@@ -64,13 +66,28 @@ final class DiscSet {
             first = false;
             Matcher m = (gdi ? gdiLine : cue).matcher(line);
             if (!m.find()) continue;
-            String name = m.group(1) != null ? m.group(1) : m.group(2);
-            if (name.contains("/") || name.contains("\\") || name.equals("..") || name.equals("."))
-                throw new IOException("The disc sheet names a track outside its folder: " + name);
-            names.add(name);
+            names.add(trackPath(m.group(1) != null ? m.group(1) : m.group(2)));
         }
         if (names.isEmpty()) throw new IOException("The disc sheet names no track files.");
         return new ArrayList<>(names);
+    }
+
+    // The Android picker grants the chosen tree. Accept its own subdirectories and the separators
+    // used by sheets written on Windows, but keep every source and destination inside that tree.
+    private static String trackPath(String name) throws IOException {
+        String portable = name.replace('\\', '/');
+        if (portable.startsWith("/") || portable.matches("^[A-Za-z]:.*"))
+            throw new IOException("The disc sheet names a track outside its folder: " + name);
+        List<String> components = new ArrayList<>();
+        for (String component : portable.split("/", -1)) {
+            if (component.equals(".")) continue;
+            if (component.isEmpty() || component.equals(".."))
+                throw new IOException("The disc sheet names an invalid track path: " + name);
+            components.add(component);
+        }
+        if (components.isEmpty() || portable.endsWith("/."))
+            throw new IOException("The disc sheet names a directory as a track: " + name);
+        return String.join("/", components);
     }
 
     // Room for `bytes` more in `folder`, with some to spare, or an error that says how much is needed.
@@ -106,37 +123,36 @@ final class DiscSet {
         String root = DocumentsContract.getTreeDocumentId(tree);
         // Leniently: only the disc's own files must be there once and copyable by name; anything
         // else in the folder (a cloud drive's duplicates, a name with a slash) is left alone.
-        List<DocumentTree.Entry> files = new ArrayList<>();
-        for (DocumentTree.Entry entry : DocumentTree.children(resolver, tree, root, true, true))
-            if (!entry.folder) files.add(entry);
+        List<DocumentTree.Entry> files = DocumentTree.children(resolver, tree, root, true, true);
         List<DocumentTree.Entry> sheets = new ArrayList<>();
-        for (DocumentTree.Entry entry : files) if (isImage(entry.name)) sheets.add(entry);
+        for (DocumentTree.Entry entry : files) if (!entry.folder && isImage(entry.name)) sheets.add(entry);
         if (sheets.isEmpty())
             throw new IOException("The folder has no .gdi, .cue or .chd disc image.");
         if (sheets.size() > 1)
             throw new IOException("The folder has more than one disc image. Choose a folder with only this game's files.");
         DocumentTree.Entry sheet = sheets.get(0);
-        List<DocumentTree.Entry> copy = new ArrayList<>();
-        copy.add(sheet);
+        Map<String, DocumentTree.Entry> copy = new LinkedHashMap<>();
+        copy.put(sheet.name, sheet);
         String name = sheet.name.toLowerCase(Locale.ROOT);
         if (!name.endsWith(".chd")) {
             try (InputStream in = open(resolver, tree, sheet)) {
                 for (String track : tracks(in, name.endsWith(".gdi"))) {
-                    DocumentTree.Entry file = named(files, track);
-                    if (file == null) throw new IOException(sheet.name + " needs " + track + ", which isn't in the folder.");
-                    if (!copy.contains(file)) copy.add(file);
+                    addTrack(resolver, tree, files, sheet.name, track, copy);
                 }
             }
         }
         long total = 0;
-        for (DocumentTree.Entry entry : copy) total += Math.max(entry.size, 0);
+        for (DocumentTree.Entry entry : copy.values()) total += Math.max(entry.size, 0);
         requireSpace(target, total);
         Files.createDirectory(target.toPath());
         byte[] buffer = new byte[1024 * 1024];
         long copied = 0;
-        for (DocumentTree.Entry entry : copy) {
+        for (Map.Entry<String, DocumentTree.Entry> track : copy.entrySet()) {
+            DocumentTree.Entry entry = track.getValue();
+            File destination = new File(target, track.getKey());
+            Files.createDirectories(destination.getParentFile().toPath());
             try (InputStream in = open(resolver, tree, entry);
-                 OutputStream out = Files.newOutputStream(new File(target, entry.name).toPath(),
+                 OutputStream out = Files.newOutputStream(destination.toPath(),
                      StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
                 for (int n; (n = in.read(buffer)) != -1;) {
                     out.write(buffer, 0, n);
@@ -147,6 +163,22 @@ final class DiscSet {
             }
         }
         return copied;
+    }
+
+    private static void addTrack(ContentResolver resolver, Uri tree, List<DocumentTree.Entry> root,
+                                 String sheet, String track, Map<String, DocumentTree.Entry> copy) throws IOException {
+        String[] components = track.split("/");
+        List<String> actual = new ArrayList<>();
+        List<DocumentTree.Entry> entries = root;
+        for (int i = 0; i < components.length; ++i) {
+            boolean directory = i + 1 < components.length;
+            DocumentTree.Entry entry = named(entries, components[i]);
+            if (entry == null || entry.folder != directory)
+                throw new IOException(sheet + " needs " + track + ", which isn't in the folder.");
+            actual.add(entry.name);
+            if (directory) entries = DocumentTree.children(resolver, tree, entry.id, true, true);
+            else copy.putIfAbsent(String.join("/", actual), entry);
+        }
     }
 
     private static InputStream open(ContentResolver resolver, Uri tree, DocumentTree.Entry entry) throws IOException {
