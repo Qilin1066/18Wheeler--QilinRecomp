@@ -3,15 +3,14 @@
 ## [Unreleased]
 
 - Android: a CUE sheet saved with a byte order mark (as some Windows editors save it) no longer loses its first track when its folder is chosen, which left the game without its data track. A sheet naming one track twice in different case no longer fails the copy.
+- Android imports CUE and GDI sheets with UTF-16 byte order marks and accepts track files in subfolders. The imported sheet uses the precise spelling of the copied files.
+- Android checks the byte counts of imported disc sheets, tracks and CHDs when the file provider reports their sizes. An incomplete import keeps the disc already installed.
 - Android: a folder that also holds other files with the same name, or a name with a slash (as cloud drives allow), can be chosen: only the disc's own files must be there once.
 - Android: a file chosen with "Choose game (CHD file)" that isn't a CHD is refused at once, from its first bytes, instead of after copying all of it.
 - Android: a disc the check refuses (another game, an unreadable image) is explained with the check's own words, as on the desktop ("This disc isn't a version this download knows..."), instead of "Disc check failed (3). See the build log."
 - Android: choosing a disc on a device without room for it says how much space is needed and how much is free, before copying, instead of failing part way with "ENOSPC".
 - Android: messages say what went wrong in words ("The folder has no .gdi, .cue or .chd disc image."), not as a Java exception ("java.io.IOException: ..."), and a failed build's message shows the last lines of the build log, the failing step's own error. A build or copy that ends after you've left the app's screen no longer closes the app.
 - Android: "Save troubleshooting log" saves the game's log, the run before's and the build's in one file; it saved only one of them, and not the game's after a failed rebuild.
-- Android: an error that ends the game (the wrong disc, a missing Vulkan driver, a stop in the game) is shown in a message before the game closes, as on iPad; the game just closed and returned to the app's first screen.
-- README: an Android section (what the APK needs, choosing the disc, building on the device, updates, where saves are and that uninstalling deletes them); the development switches `QILIN_PROGRESS` and `QILIN_CLOCK` are listed.
-- The smoke runner (`tools/check/run_smoke.ps1`) passes an extracted disc folder whose path ends in a backslash correctly (the game got `D:\disc"` and didn't find it).
 - CI: the Android APK's version is checked against `CMakeLists.txt` on a release tag, as the other downloads' are, and the launcher's Java is compiled and its new test (`tools/player-kit/android/tests`) run before the APK is built.
 
 ## [0.2.0] - 2026-12-17
