@@ -11,6 +11,7 @@
 - Android: "Save troubleshooting log" saves the game's log, the run before's and the build's in one file; it saved only one of them, and not the game's after a failed rebuild.
 - Android: changing the system's language, text direction or font size while the game is open no longer ends it (SDL can't take its activity being made again, and quit); and the game asks a TV for its low-latency game mode.
 - Android: tapping Play twice quickly no longer ends the game as it starts (a second game screen made SDL end the process); the app's screen is brought up to date whenever you come back to it.
+- Android: Play with no controller or keyboard connected says so first (the game has no touch controls), with "Play anyway".
 - Android: the app has an icon on the home screen (the desktop launcher's); it showed Android's generic robot.
 - Android: an error that ends the game (the wrong disc, a missing Vulkan driver, a stop in the game) is shown in a message before the game closes, as on iPad; the game just closed and returned to the app's first screen.
 - Another release's disc whose IP.BIN gives no region is started on a European PAL console, as the port's own build, instead of a European console with an NTSC picture (`wheeler::console_for_areas`, tested in `wheeler_game_test`).

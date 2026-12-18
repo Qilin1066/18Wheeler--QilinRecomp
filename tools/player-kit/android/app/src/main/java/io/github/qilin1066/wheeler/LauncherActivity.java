@@ -66,10 +66,12 @@ public final class LauncherActivity extends Activity {
         play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
         play.setOnClickListener(v -> {
             if (DeviceBuild.ready(this)) {
-                // Once: a second tap before the game's screen came up started a second game
-                // activity, which SDL refuses by ending the process, the first game with it.
-                play.setEnabled(false);
-                startActivity(new Intent(this, GameActivity.class));
+                if (hasController()) startGame();
+                else new AlertDialog.Builder(this).setTitle("No controller connected")
+                    .setMessage("The game is played with a game controller (or a keyboard): there are no touch "
+                        + "controls. Connect one by Bluetooth or USB first.")
+                    .setPositiveButton("Play anyway", (dialog, which) -> startGame())
+                    .setNegativeButton("Cancel", null).show();
             }
             else buildGame();
         });
@@ -85,6 +87,24 @@ public final class LauncherActivity extends Activity {
         // CI's check of the toolchain in an emulator (a debug APK only): see DeviceBuild.selfTest.
         // Once per launch: not again when the activity is recreated (a rotation, say).
         if (BuildConfig.DEBUG && state == null && getIntent().getBooleanExtra("qilin.selftest", false)) selfTest();
+    }
+    private void startGame() {
+        // Once: a second tap before the game's screen came up started a second game activity,
+        // which SDL refuses by ending the process, the first game with it.
+        play.setEnabled(false);
+        startActivity(new Intent(this, GameActivity.class));
+    }
+    // A game controller, or a full keyboard, connected now.
+    private static boolean hasController() {
+        for (int id : android.view.InputDevice.getDeviceIds()) {
+            android.view.InputDevice device = android.view.InputDevice.getDevice(id);
+            if (device == null || device.isVirtual()) continue;
+            int sources = device.getSources();
+            if ((sources & android.view.InputDevice.SOURCE_GAMEPAD) == android.view.InputDevice.SOURCE_GAMEPAD
+                || (sources & android.view.InputDevice.SOURCE_JOYSTICK) == android.view.InputDevice.SOURCE_JOYSTICK
+                || device.getKeyboardType() == android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC) return true;
+        }
+        return false;
     }
     // Back from the game (or from elsewhere): Play again, and what's there now.
     @Override protected void onResume() {
