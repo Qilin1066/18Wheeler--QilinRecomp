@@ -279,15 +279,12 @@ int run(int argc, char** argv) {
     if (disc.image) cd_audio.emplace(*disc.image);
     dreamcast::map_aica(cd_audio ? &*cd_audio : nullptr);
     // The console the disc is for: the build's (a retail European console, Europe and PAL, for the
-    // European disc); an unchecked build's from IP.BIN's areas (Europe alone: PAL).
+    // European disc); an unchecked build's from IP.BIN's areas (game_places.hpp's console_for_areas).
     if (places) {
         shinobi::set_bios_region(places->console_area, places->console_broadcast);
     } else {
-        const std::string areas = ip ? ip->area_symbols : std::string();
-        const bool europe_only = areas.find('E') != std::string::npos && areas.find('U') == std::string::npos &&
-                                 areas.find('J') == std::string::npos;
-        shinobi::set_bios_region(europe_only ? '2' : areas.find('U') != std::string::npos ? '1' : areas.find('J') != std::string::npos ? '0' : '2',
-                                 europe_only ? '1' : '0');
+        const wheeler::ConsoleRegion region = wheeler::console_for_areas(ip ? std::string_view(ip->area_symbols) : std::string_view());
+        shinobi::set_bios_region(region.area, region.broadcast);
     }
     shinobi::install_bios(*disc.drive);
     if (places) wheeler::install_console_settings(*places);

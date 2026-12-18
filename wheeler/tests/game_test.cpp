@@ -274,6 +274,22 @@ void test_game_places() {
     wheeler::use_game_places(places, build->interrupt_entry);
 }
 
+// An unchecked build's console, from IP.BIN's area symbols (main.cpp): an area and a broadcast
+// that go together, Europe and PAL when the areas can't be read (it was Europe and NTSC).
+void test_console_for_areas() {
+    const auto is = [](std::string_view areas, char area, char broadcast) {
+        const wheeler::ConsoleRegion r = wheeler::console_for_areas(areas);
+        return r.area == area && r.broadcast == broadcast;
+    };
+    CHECK(is("E      ", '2', '1'));
+    CHECK(is("  U    ", '1', '0'));
+    CHECK(is("J      ", '0', '0'));
+    CHECK(is("JUE    ", '1', '0'));
+    CHECK(is("J E    ", '0', '0'));
+    CHECK(is("", '2', '1'));
+    CHECK(is("       ", '2', '1'));
+}
+
 int main() {
     rt::GuestMemory memory;
     if (!memory.ok()) {
@@ -288,6 +304,7 @@ int main() {
     test_interrupt_entry();
     test_console();
     test_known_build();
+    test_console_for_areas();
     rt::g_mem = nullptr;
     if (g_failures) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);

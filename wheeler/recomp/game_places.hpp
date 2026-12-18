@@ -30,4 +30,13 @@ struct GamePlaces {
 // The row for a build by its program's SHA-256; null for one the port doesn't know.
 const GamePlaces* game_places(std::string_view sha256);
 
+// The console an unchecked build's disc is for, from IP.BIN's area symbols ('J', 'U', 'E'): a
+// European-only disc a European PAL console; one the Americas take an American NTSC one; a
+// Japanese one a Japanese NTSC one; and one whose areas can't be read (none, or no IP.BIN) a
+// European PAL one, as the port's own build (an area and a broadcast that go together).
+struct ConsoleRegion {
+    char area = '2', broadcast = '1';
+};
+ConsoleRegion console_for_areas(std::string_view areas);
+
 }  // namespace wheeler
