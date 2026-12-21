@@ -2,23 +2,53 @@
 
 A Dreamcast static recompilation project for **18 Wheeler: American Pro Trucker**. The project uses the C++23 recompiler, Vulkan 1.3 renderer, SDL3 host, F1 menu and Qilin player-kit launcher from MetropolisStreetRacer--QilinRecomp. Players supply their own disc image. The repository contains source and build infrastructure.
 
+In F1, tick **Original** to compare the original picture with your current display settings. Untick it to restore your settings.
+
+## Your disc
+
+**Supported release:** 18 Wheeler: American Pro Trucker (Europe), the European disc, product `MK-5106450`, version 1.700 (the recompiler's known build, `wheeler/recomp/known_builds.cpp`).
+
+**Files:** a GD-ROM `.cue` with its `.bin` files beside it, a `.gdi` with its track files beside it, or a `.chd` on its own. CUE tracks can share a single BIN file. The download reads them where they are: nothing else is needed, and nothing is uploaded. Other kinds are refused: a `.cdi`, an `.iso`, or a `.zip`/`.7z` of the dump (unpack it first).
+
+**Make one from your own console:** dump your own GD-ROM as a Redump-style dump (a `.cue` and one `.bin` per track); this repository has no dumping guide of its own.
+
+**Check your dump:** the launcher checks it as soon as you choose it, or run `qilin identify <disc.cue> --json` (exit 0 the right disc, or another release of the game, built unchecked; 3 another disc; 2 unreadable). It hashes the boot file, `1ST_READ.BIN` (loaded and entered at `0x8C010000`), whose SHA-256 must be `0cc3b6eae916cf98482f6effc7bf2964dfcd44ae9c2dc91c16e059185324f806`. The right disc: "This is 18 Wheeler: American Pro Trucker (Europe), MK-5106450 version 1.700: the right disc." Another game's disc: "This disc isn't a version this download knows…", naming what the disc says it is (product, version, region, kind of file) and what is needed.
+
+A reissue that names the game in IP.BIN can use a known build if IP.BIN points to a renamed, byte-identical copy of `1ST_READ.BIN`. The launcher stages it under the usual filename for recompilation.
+
+The boot filename in `IP.BIN` can use a different case or include an ISO version suffix such as `;1`. The launcher still checks the executable against the build it uses.
+
+**Other versions:** another region's or version's disc of 18 Wheeler (the USA or Japanese one), whose bootstrap (IP.BIN) names the game, is taken *unchecked*: identify answers exit 0, "a release of the game this port hasn't been checked with, so it is built unchecked", with its title, product, version, `1ST_READ.BIN`'s and IP.BIN's SHA-256 (also on standard error), and the launcher builds it with `qilin lift --unchecked` and `qilin armlift --unchecked`. It plays only as far as the recompiler's own analysis reaches, without widescreen and the port's other additions, and its sound works only if it carries the European build's sound driver byte for byte. When it stops, its message names the disc and its hashes: please [open an issue](https://github.com/Qilin1066/18Wheeler--QilinRecomp/issues) with it, so the release can be added. Saves are the game's, not the region's: one memory card (`memory_card_a1.bin`) in the one data folder (`wheeler`), whichever disc the game was built from.
+
 ## Development status
 
 The European GD-ROM boots on Windows and enters the opening Key West race. Testing has covered the race timeout, Continue retry, and the game's VMU Save and Load commands. The Key West audio capture no longer clips at full scale. Completed deliveries, audio fidelity against hardware, and game-specific enhancements still need validation. [Runtime bring-up](docs/startup.md)
 
-The shared renderer provides resolution scaling, MSAA, SMAA, FSR 1, anisotropic filtering, texture packs and CRT filters. The shared menu opens with F1, Esc or Back + Start. The port keeps the original aspect ratio and frame cadence while camera and timing hooks are being verified.
+The shared renderer provides resolution scaling, MSAA, SMAA, FSR 1, anisotropic filtering, texture packs and CRT filters. The shared menu opens with F1, Esc or Back + Start. On a wider screen, races are drawn wider rather than stretched (F1's aspect ratio; [Widescreen](docs/startup.md#widescreen)): in the cab view the HUD's corner pieces move out to the screen's corners, and the menus keep their 4:3 shape. The game runs at its original frame rate.
+
+**F1 → Graphics → Draw distance** keeps race objects visible farther away. Choose Original (1x), 2x, 4x, 8x or 16x. The choice takes effect when you resume and is saved for the next launch. Higher settings can reduce performance.
 
 The CI and player-kit scripts target Windows x64, Linux x64 and ARM64, macOS Intel and Apple silicon, and an iOS kit built from macOS.
 
-## Disc
+## Playing
 
-Use the European Dreamcast release, product **MK-5106450**, version **1.700**. The disc reader accepts a Redump-style `.cue` with its `.bin` tracks, `.gdi` or `.chd`.
+Each release has a download for Windows, Linux (x86-64 and ARM64), macOS and Android ([below](#android)) on the [Releases](https://github.com/Qilin1066/18Wheeler--QilinRecomp/releases) page: `18Wheeler--QilinRecomp-X.Y.Z-windows-x64.zip`, `-linux-x86_64.tar.gz`, `-linux-arm64.tar.gz` and `-macos.dmg`. None of them holds anything from the game.
 
-| Item | Value |
-| --- | --- |
-| Boot file | `1ST_READ.BIN` |
-| Load and entry address | `0x8C010000` |
-| Boot file SHA-256 | `0cc3b6eae916cf98482f6effc7bf2964dfcd44ae9c2dc91c16e059185324f806` |
+1. Unzip it (on a Mac, open the disk image and drag the app onto Applications), then double-click **Play 18 Wheeler**.
+2. Choose your disc: its `.cue` (with the `.bin` tracks beside it), its `.gdi` or its `.chd`, or drag it onto the window.
+3. The first start builds the game from it, once (a few minutes on a desktop PC). After that, **Play** starts it straight away.
+
+The download's `README.txt` has the details: what each system needs (Vulkan 1.3 above all), where the logs, saves and settings go, updates, and the first-start warnings Windows and macOS show for unsigned programs.
+
+### Android
+
+Each release also has `18Wheeler--QilinRecomp-X.Y.Z-android.apk`, which builds the game on the phone or tablet from your own disc, with no PC. It needs Android 13 or newer, a 64-bit ARM processor and a Vulkan 1.3 driver (the app says so if the device has none), and a game controller to play: there are no touch controls.
+
+1. Install the APK (Android asks you to allow installs from the browser or file manager you opened it with).
+2. Open **18 Wheeler** and choose your disc: **Choose game (CHD file)** for a `.chd`, or **Choose a GDI or CUE folder** for the folder holding a `.gdi` or `.cue` and its track files (only the sheet and the tracks it names are copied; put them in a folder of their own, since Android doesn't let an app choose the Download folder itself). The app copies it into its own storage, so the device needs room for the image, and more for the build.
+3. Tap **Build game**, and keep the app on screen until it says **Ready to play** (the screen stays on meanwhile): the first build compiles the whole game on the device and takes a while. Then **Play**.
+
+Each release is signed with the same key, so a new APK installs over the one before, keeping your disc and saves (it then builds the game again for the new version); the earlier preview APK must be uninstalled first. Your saves and settings are in the app's own storage, which Android doesn't back up: uninstalling the app deletes them. If something goes wrong, **Save troubleshooting log** saves the game's logs and the build's in one file to send with a report.
 
 ## Build and run
 
@@ -40,9 +70,11 @@ cmake --build build-game --config Release --parallel 2 --target wheeler
 build-game/wheeler "/path/to/disc.cue"
 ```
 
-With Visual Studio, the executables are `build/Release/qilin.exe` and `build-game/Release/wheeler.exe`. Use `QILIN_HEADLESS=1` to trace startup without a window. `-DQILIN_BRINGUP=ON` records the guest instruction at each tracked memory access for stop reports. The Windows runtime writes `wheeler.log` under `%LOCALAPPDATA%\qilin\wheeler`.
+For another region's or version's disc (`qilin identify` says it is built unchecked), add `--unchecked` to both `qilin lift` and `qilin armlift`, as the launcher does (`tools/game.conf`); without it they refuse a boot program the port doesn't know. With Visual Studio, the executables are `build/Release/qilin.exe` and `build-game/Release/wheeler.exe`. Use `QILIN_HEADLESS=1` to trace startup without a window. `-DQILIN_BRINGUP=ON` records the guest instruction at each tracked memory access for stop reports. The game writes `wheeler.log` in its data folder (`%LOCALAPPDATA%\qilin\wheeler`, `~/Library/Application Support/qilin/wheeler` or `$XDG_DATA_HOME/qilin/wheeler`) and keeps the run before as `wheeler.old.log`: attach both when reporting a problem.
 
 Other CMake options: `-DQILIN_SANITIZE=address,undefined` (GCC and Clang) builds everything with those sanitizers, as CI's `linux-x64-asan-ubsan` job does; `-DQILIN_HOST=OFF` leaves out SDL3, Vulkan and the game (CI's ThreadSanitizer job builds `dreamcast_clock_test` so); `-DQILIN_PLAYER_KIT=ON` builds the downloads' `libwheeler_kit.a` and `build-flags.txt` (`tools/player-kit`); `-DQILIN_WATCH=ON` (with `QILIN_GEN_DIR` and `QILIN_BRINGUP`) enables the `QILIN_WATCH` switch below.
+
+The differential test runs lifted functions against the original code under QEMU (`qemu-system-sh4`, run as a tool; Linux or Windows) and compares everything they leave behind: build `qilin_difftest` in the game's build (`--target qilin_difftest`), then `python3 tools/difftest/difftest.py --harness build-game/qilin_difftest --bin disc/1ST_READ.BIN --gen gen` (`--only <address>` for one function, `--limit`, `--shuffle`, `--report out.json`). It knows only the European `1ST_READ.BIN`; its docstring says what it compares and what it can't.
 
 Keep `disc/` and `gen/` local. The player kit uses the same extraction and lift commands for both processors, then compiles the generated sources on the player's computer.
 
@@ -67,8 +99,8 @@ The headless runtime also accepts these options directly.
 | `QILIN_RESIZE` | `1920x1080@600,720x1280@900` | Headless: resize the screen at those pictures. |
 | `QILIN_WAV` | `mix.wav` | Record the stereo mix as 44.1 kHz, 16-bit PCM. |
 | `QILIN_SCREEN` | `640x480` | The headless screen's size, 64 to 8192 each way (1280x960 if not set). Ignored with a window. |
-| `QILIN_SCALE` | `1` | Host pixels per Dreamcast pixel, 1 to 8, over the settings file's `scale`. |
-| `QILIN_SAVE_DIR` | `D:\scratch\profile` | The data folder (settings, VMU and flash images, log) in place of `%LOCALAPPDATA%\qilin\wheeler`, `~/Library/Application Support/qilin/wheeler` or `$XDG_DATA_HOME/qilin/wheeler`. |
+| `QILIN_SCALE` | `1` | Host pixels per Dreamcast pixel, 1 to 8, over the settings file's `internal_scale`. |
+| `QILIN_SAVE_DIR` | `D:\scratch\profile` | The data folder (settings, VMU and flash images, log) in place of `%LOCALAPPDATA%\qilin\wheeler`, `~/Library/Application Support/qilin/wheeler` or `$XDG_DATA_HOME/qilin/wheeler`. `WHEELER_SAVE_DIR`, when set, is used before it. |
 
 Development switches, read at start-up. Those marked *set* are on when the variable is set to anything; the others are on when it is set and does not start with `0`.
 
@@ -85,6 +117,8 @@ Development switches, read at start-up. Those marked *set* are on when the varia
 | `QILIN_PRESENT_STATS` | Log presentation counts and timeouts every 10 seconds, not only when something timed out. |
 | `QILIN_SOUND_STATS` | Log the sound queue's statistics every 10 seconds, not only when the sound ran dry or dropped. |
 | `QILIN_RENDER_STATS` | Log every 600 renders where a render's time goes: building the scene, waiting for the previous render's GPU work, recording, the GPU's own time (timestamps), and the longest gap between renders. |
+| `QILIN_PROGRESS` | Every five seconds of guest time, write how many pictures the game has shown to stderr (and, in a `-DQILIN_BRINGUP` build, the instruction it is at), so a run that shows nothing still says whether the game is running. |
+| `QILIN_CLOCK=2000-11-30T12:00:00` | Start the console's clock at that local date and time and run it with guest time instead of the computer's clock, so a scripted run sees the same date and time every time. |
 | `QILIN_PRIORITY=normal` | Windows: keep the process at normal priority instead of above normal. |
 | `QILIN_SORT_BY_TRIANGLE` (*set*) | Sort the translucent list by triangle instead of per pixel. |
 | `QILIN_NO_DYNAMIC_BLEND` | Do not use `VK_EXT_extended_dynamic_state3` blend state, for a driver that misbehaves with it. |
@@ -100,7 +134,7 @@ Development switches, read at start-up. Those marked *set* are on when the varia
 - `recomp/`: the recompiler (`qilin`) and the runtime lifted code runs on, as Metropolis Street Racer--QilinRecomp has them.
 - `shinobi/`: the console below the lifted Shinobi library, in namespace `shinobi`: the boot ROM's system calls, the SH-4's on-chip registers, the real-time clock, the boot ROM's font, the GD-ROM drive and the sound CPU running the lifted driver. Shared with Metropolis Street Racer--QilinRecomp, its master.
 - `dreamcast/` and `host/`: the Dreamcast hardware layer (renderer, sound chip, Maple, the F1 menu, the program's log and crash reports) and the host layer (window, Vulkan, sound, pads). Shared with every Dreamcast port; Toy Commander--QilinRecomp is their master.
-- `wheeler/`: what is 18 Wheeler's own: its program (`main.cpp`: the disc, its CD audio, the console's region, the boot), its side of `dreamcast/src/game.hpp` (`game.cpp`), its known build and its tests.
+- `wheeler/`: what is 18 Wheeler's own: its program (`main.cpp`: the disc, its CD audio, the console's region, the boot), its side of `dreamcast/src/game.hpp` (`game.cpp`, with the answers to Shinobi's language and sound-mode queries), its known build and its tests.
 
 Shared files are changed in their master and copied here with `tools/shared/sync.py`; the test `shared_files_check` fails when a copy differs ([docs/shared-code.md](docs/shared-code.md)).
 

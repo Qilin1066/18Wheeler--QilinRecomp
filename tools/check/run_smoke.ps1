@@ -36,7 +36,10 @@ switch ($Mode) {
 }
 
 $endPicture = $frames[-1]
-$info = [Diagnostics.ProcessStartInfo]::new($runtimePath, '"' + $discPath + '"')
+$failure = $null
+# Quoted as the C runtime reads a command line: backslashes before the closing quote doubled, or
+# a folder's path ending in one (D:\disc\) reached the game as D:\disc" and wasn't found.
+$info = [Diagnostics.ProcessStartInfo]::new($runtimePath, '"' + ($discPath -replace '(\\+)$', '$1$1') + '"')
 $info.UseShellExecute = $false
 $info.CreateNoWindow = $true
 $info.RedirectStandardOutput = $true
@@ -44,9 +47,11 @@ $info.RedirectStandardError = $true
 $info.WorkingDirectory = $outputPath
 
 # Every QILIN_ switch the calling shell has set (QILIN_PARTIAL_DISC, QILIN_SCALE, the traces...)
-# would change the run: only the ones set below reach the game.
+# would change the run: only the ones set below reach the game. WHEELER_SAVE_DIR too: the game
+# takes it before QILIN_SAVE_DIR (host/src/paths.cpp), so the run would use, and write to, that
+# folder's settings and saves instead of its own profile below.
 foreach ($name in @($info.EnvironmentVariables.Keys)) {
-    if ($name -like 'QILIN_*') { $info.EnvironmentVariables.Remove($name) }
+    if ($name -like 'QILIN_*' -or $name -eq 'WHEELER_SAVE_DIR') { $info.EnvironmentVariables.Remove($name) }
 }
 $info.EnvironmentVariables['QILIN_HEADLESS'] = '1'
 $info.EnvironmentVariables['QILIN_SCREEN'] = '640x480'
@@ -75,8 +80,8 @@ try {
                 $game.WaitForExit()
             }
             [Threading.Tasks.Task]::WaitAll(@($stdoutCopy, $stderrCopy))
-            if (-not $finished) { throw "The game exceeded $TimeoutSeconds seconds. See $errorLog." }
-            if ($game.ExitCode -ne 0) { throw "The game exited with code $($game.ExitCode). See $errorLog." }
+            if (-not $finished) { $failure = "The game exceeded $TimeoutSeconds seconds." }
+            elseif ($game.ExitCode -ne 0) { $failure = "The game exited with code $($game.ExitCode)." }
         } finally {
             $game.Dispose()
         }
@@ -86,9 +91,14 @@ try {
 } finally {
     $stdout.Dispose()
 }
-
-if (-not (Select-String -LiteralPath $errorLog -Pattern "^QILIN_PICTURES: reached $endPicture$" -Quiet)) {
-    throw "The game exited before reaching picture $endPicture. See $errorLog."
+if (-not $failure -and -not (Select-String -LiteralPath $errorLog -Pattern "^QILIN_PICTURES: reached $endPicture$" -Quiet)) {
+    $failure = "The game exited before reaching picture $endPicture."
+}
+# A failed run's last lines of stderr (the stop report or fatal message), so the cause is on the
+# console and not only in the log.
+if ($failure) {
+    $tail = (Get-Content -LiteralPath $errorLog -Tail 12 -ErrorAction SilentlyContinue) -join [Environment]::NewLine
+    throw "$failure See $errorLog. Its last lines:$([Environment]::NewLine)$tail"
 }
 foreach ($frame in $frames) {
     $file = Join-Path $outputPath "frames/frame_$frame.ppm"

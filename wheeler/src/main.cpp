@@ -24,12 +24,15 @@
 #include "disc_audio.hpp"
 #include "drive.hpp"
 #include "game.hpp"
+#include "game_places.hpp"
+#include "graphics_settings.hpp"
 #include "gdrom.hpp"
 #include "guest.hpp"
 #include "memory.hpp"
 #include "onchip.hpp"
 #include "interrupts.hpp"
 #include "clock.hpp"
+#include "console.hpp"
 #include "program.hpp"
 #include "pvr.hpp"
 #include "rtc.hpp"
@@ -45,6 +48,11 @@
 #include "sha256.hpp"
 #include "system.hpp"
 #include "sound_cpu.hpp"
+
+#if defined(__ANDROID__)
+#include <SDL3/SDL_main.h>
+#include <SDL3/SDL_messagebox.h>
+#endif
 
 #if defined(QILIN_IOS)
 // iPadOS and iOS: SDL's own main starts UIKit and calls this file's main
@@ -69,6 +77,18 @@ constexpr uint32_t kGameStackTop = 0x0D000000u;
 
 struct BootHandoff {};
 
+#if defined(__ANDROID__)
+// Android: no launcher watches the game's process, as the desktops' does (it shows the errors
+// log's last lines), and stderr goes nowhere, so a fatal error or a stop closed the game with
+// no word: back to the app's first screen as if nothing had happened. Said in a message box,
+// pointing to the log, before the process ends.
+void show_android(const char* text) {
+    std::string shown = text;
+    shown += "\n\nThe app's \"Save troubleshooting log\" saves the details to send with a report.";
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "18 Wheeler", shown.c_str(), nullptr);
+}
+#endif
+
 // The game's image and IP.BIN in RAM, and RAM above the image cleared, as on a first start. Low
 // RAM below the image (the boot ROM's vectors and SYSINFO) is the console's and stays.
 // (Checked here, where it is copied: read_disc checks as it reads, and a restart loads it again.)
@@ -77,7 +97,7 @@ void load_program(const std::vector<uint8_t>& program, const std::vector<uint8_t
         rt::fatal("the game's program (%zu bytes) or IP.BIN (%zu bytes) is larger than its place in RAM", program.size(), ip_bin.size());
     std::memcpy(rt::g_mem + kProgram, program.data(), program.size());
     std::memset(rt::g_mem + kProgram + program.size(), 0, kRamEnd - kProgram - program.size());
-    if (!ip_bin.empty()) std::memcpy(rt::g_mem + kIpBin, ip_bin.data(), std::min<size_t>(ip_bin.size(), 0x8000u));
+    if (!ip_bin.empty()) std::memcpy(rt::g_mem + kIpBin, ip_bin.data(), ip_bin.size());
 }
 
 // A whole file of at most `limit` bytes; nullopt when it is missing, larger or can't be read
@@ -95,12 +115,16 @@ std::optional<std::vector<uint8_t>> read_whole(const std::filesystem::path& p, s
 
 // A file at the top of an extracted disc folder, its name matched without regard to case (the
 // disc's names are upper case; a copy's may not be, and the drive matches them so: drive.cpp).
-std::optional<std::vector<uint8_t>> read_in_folder(const std::filesystem::path& folder, std::string_view name, size_t limit) {
+std::optional<std::vector<uint8_t>> read_in_folder(const std::filesystem::path& folder, std::string_view name, size_t limit,
+                                                   bool* present = nullptr) {
+    // (Stepped with an error code: a range-for's ++ throws on a read error, which nothing here catches.)
     std::error_code ec;
-    for (const auto& e : std::filesystem::directory_iterator(folder, ec)) {
-        const std::string found = qilin::utf8_path(e.path().filename());
-        if (std::ranges::equal(found, name, [](char x, char y) { return std::toupper(static_cast<unsigned char>(x)) == y; }))
-            return read_whole(e.path(), limit);
+    for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string found = qilin::utf8_path(it->path().filename());
+        if (qilin::iso9660::same_path(found, name)) {
+            if (present) *present = true;
+            return read_whole(it->path(), limit);
+        }
     }
     return std::nullopt;
 }
@@ -109,6 +133,7 @@ struct Disc {
     std::unique_ptr<qilin::GdRom> image;  // the player's disc image, when that's what was given
     std::unique_ptr<shinobi::Drive> drive;
     std::vector<uint8_t> program, ip_bin;
+    std::string program_name = "1ST_READ.BIN";
 };
 
 // The game and IP.BIN from the player's disc image (.cue, .gdi or .chd), or, for
@@ -118,39 +143,54 @@ Disc read_disc(const std::filesystem::path& path) {
     const std::string shown = qilin::utf8_path(path);  // for messages (a Windows path may be any text)
     std::error_code ec;
     if (std::filesystem::is_directory(path, ec)) {
-        auto program = read_in_folder(path, "1ST_READ.BIN", kRamEnd - kProgram);
-        if (!program || program->empty()) rt::fatal("%s: missing, oversized or unreadable 1ST_READ.BIN", shown.c_str());
+        // Required, as the folder's drive requires it (drive.cpp): said here, with what it is.
+        auto ip = read_in_folder(path, "IP.BIN", kProgram - kIpBin);
+        if (!ip || ip->empty())
+            rt::fatal("%s: missing, oversized or unreadable IP.BIN (an extracted disc folder needs the disc's 32 KB system area "
+                      "as IP.BIN, beside 1ST_READ.BIN)", shown.c_str());
+        d.ip_bin = std::move(*ip);
+        bool canonical_present = false;
+        auto program = read_in_folder(path, d.program_name, kRamEnd - kProgram, &canonical_present);
+        const auto bootstrap = qilin::IpBin::parse(d.ip_bin);
+        const auto boot = bootstrap ? qilin::iso9660::boot_name(bootstrap->boot_file) : std::string_view{};
+        if (!canonical_present && !boot.empty() && !qilin::iso9660::same_path(boot, "IP.BIN")) {
+            d.program_name = boot;
+            program = read_in_folder(path, d.program_name, kRamEnd - kProgram);
+        }
+        if (!program || program->empty())
+            rt::fatal("%s: missing, oversized or unreadable %s", shown.c_str(), d.program_name.c_str());
         d.program = std::move(*program);
-        if (auto ip = read_in_folder(path, "IP.BIN", kProgram - kIpBin)) d.ip_bin = std::move(*ip);
         std::string why;
         d.drive = shinobi::Drive::of_folder(path, why);
         if (!d.drive) rt::fatal("%s: %s", shown.c_str(), why.c_str());
         return d;
     }
     auto disc = qilin::GdRom::open(path);
-    if (!disc) rt::fatal("%s: %s", shown.c_str(), disc.error().c_str());
+    // (Most of the reader's messages name the file and line already: the path once, not twice.)
+    if (!disc) rt::fatal("%s%s%s", disc.error().contains(shown) ? "" : shown.c_str(), disc.error().contains(shown) ? "" : ": ",
+                         disc.error().c_str());
     d.image = std::make_unique<qilin::GdRom>(std::move(*disc));
     auto files = d.image->files();
     if (!files) rt::fatal("%s: %s", shown.c_str(), files.error().c_str());
-    for (const qilin::GdFile& f : *files)
-        if (f.path == "1ST_READ.BIN") {
-            if (f.size > kRamEnd - kProgram) rt::fatal("%s: 1ST_READ.BIN is larger than RAM", shown.c_str());
-            auto bytes = d.image->read_file(f);
-            if (!bytes) rt::fatal("%s: 1ST_READ.BIN: %s", shown.c_str(), bytes.error().c_str());
-            d.program = std::move(*bytes);
-            break;
-        }
-    if (d.program.empty()) rt::fatal("%s: no 1ST_READ.BIN on this disc (is it 18 Wheeler?)", shown.c_str());
     auto ip = d.image->system_area();
     if (!ip) rt::fatal("%s: IP.BIN: %s", shown.c_str(), ip.error().c_str());
     d.ip_bin = std::move(*ip);
+    const auto bootstrap = qilin::IpBin::parse(d.ip_bin);
+    const auto* program = qilin::game_program(*files, "1ST_READ.BIN", bootstrap ? std::string_view(bootstrap->boot_file) : std::string_view{});
+    if (!program || program->size == 0) rt::fatal("%s: no game program on this disc", shown.c_str());
+    d.program_name = program->path;
+    if (program->size > kRamEnd - kProgram) rt::fatal("%s: %s is larger than RAM", shown.c_str(), program->path.c_str());
+    auto bytes = d.image->read_file(*program);
+    if (!bytes) rt::fatal("%s: %s: %s", shown.c_str(), program->path.c_str(), bytes.error().c_str());
+    d.program = std::move(*bytes);
     d.drive = shinobi::Drive::of_image(*d.image);
     return d;
 }
 
 // Bring-up: every five seconds of guest time, a line saying where the game is (the instruction
 // of its last access outside the CPU's registers) and how many pictures it has shown, so a
-// run that shows nothing still says whether the game is running and where.
+// run that shows nothing still says whether the game is running and where. Only with
+// QILIN_PROGRESS=1 (dreamcast::video::on_blank): a player's errors log stays free of it.
 void progress() {
     // Every five seconds of guest time.
     static uint64_t reported = 0;
@@ -174,25 +214,71 @@ int run(int argc, char** argv) {
     const qilin::CommandLine command_line(argc, argv);
     argc = command_line.count();
     argv = command_line.values();
-    if (argc != 2) {
-        std::fprintf(stderr, "usage: wheeler <disc image (.cue, .gdi or .chd), or a folder of the extracted disc>\n");
-        return 1;
+    // A wrong command line opens no log (that would move the last run's to <game>.old.log):
+    // the build line and the usage to stderr.
+    // --version and --help answer on stdout and exit 0, as qilin's do: taken as a disc's path, they
+    // opened the log (moving the last run's to wheeler.old.log) only to stop on a file not found.
+    if (argc == 2 && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-V") == 0)) {
+        std::printf("%s\n", dreamcast::program::build_line());
+        return 0;
+    }
+    const bool help = argc == 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0);
+    if (argc != 2 || help) {
+        std::fprintf(help ? stdout : stderr,
+                     "%s\nusage: wheeler <disc image (.cue, .gdi or .chd), or a folder of the extracted disc>\n"
+                     "       wheeler --version | --help\n",
+                     dreamcast::program::build_line());
+        return help ? 0 : 1;
     }
     dreamcast::program::open_log();
+#if defined(__ANDROID__)
+    rt::on_fatal(show_android);
+#endif
     dreamcast::program::report_crashes();
     dreamcast::program::run_above_background();
     // The host layer's fatal errors (Vulkan, SDL, the sound device) end the game as its own do.
     qilin::host::set_fatal_handler([](const char* message) { rt::fatal("%s", message); });
     dreamcast::set_command_line(argc, argv);  // for the menu's "Restore and restart"
-    Disc disc = read_disc(qilin::native_path(argv[1]));
+    // Static, as the memory below: the CD audio (the sound thread) reads the image and the boot
+    // ROM's GD-ROM calls use the drive until the process ends, after run has returned (a stop's
+    // report, the game's end). A local here was freed under them as run returned.
+    static Disc disc;
+    disc = read_disc(qilin::native_path(argv[1]));
     // The game this build was lifted from, and nothing else: lifted code is that file's.
     const std::string sha = qilin::sha256_hex(disc.program);
-    if (sha != rt::g_lifted_sha256)
-        rt::fatal("this disc's 1ST_READ.BIN (SHA-256 %s) isn't the one this build was made from (%s)", sha.c_str(),
-                  rt::g_lifted_sha256);
+    if (sha != rt::g_lifted_sha256) {
+        // Which disc the build is from (the known build's title, product and version), so the
+        // player knows what to start it with; a hash alone told them nothing.
+        std::string made_from = rt::g_lifted_sha256;
+        if (const qilin::KnownBuild* b = qilin::known_build(rt::g_lifted_sha256))
+            made_from += ": " + std::string(b->title) + ", " + std::string(b->product_number) + " " + std::string(b->version);
+        rt::fatal("%s: this disc's %s (SHA-256 %s) isn't the one this build was made from (%s). Start the game with the "
+                  "disc image it was built from, or build it again from this one.",
+                  argv[1], disc.program_name.c_str(), sha.c_str(), made_from.c_str());
+    }
+    // What was started, for a report: the image or a development folder, and what it held.
+    rt::log("wheeler: %s (%s): %s %zu bytes, the build's; IP.BIN %zu bytes", argv[1],
+            disc.image ? "disc image" : "extracted folder", disc.program_name.c_str(), disc.program.size(), disc.ip_bin.size());
     const qilin::KnownBuild* build = qilin::known_build(sha);
-    if (!build || !build->sound_driver_size) rt::fatal("this boot program has no supported sound driver");
-    if (build->variable_fp_bank) rt::g_fp_call_mask = 3;
+    // Another build of the game than the port's (qilin lift --unchecked made it from this disc):
+    // no places for the port's own parts (game_places.hpp), and every stop says what the disc is
+    // and what to report. Its sound driver, if it is a known build's driver byte for byte, is
+    // that one (qilin armlift found it the same way: bootfile.hpp's find_sound_driver).
+    const wheeler::GamePlaces* const places = wheeler::game_places(sha);
+    const auto ip = qilin::IpBin::parse(disc.ip_bin);
+    std::optional<std::size_t> driver_size;
+    if (build && build->sound_driver_size) driver_size = build->sound_driver_size;
+    if (!build) {
+        static const std::string ip_sha = qilin::sha256_hex(disc.ip_bin);
+        static const std::string title = ip ? ip->title : std::string(), product = ip ? ip->product_number : std::string(),
+                                 version = ip ? ip->version : std::string();
+        dreamcast::program::set_unchecked({.game = "18 Wheeler: American Pro Trucker", .title = title, .product = product,
+                                           .version = version, .boot_file = disc.program_name, .boot_sha256 = sha, .ip_sha256 = ip_sha,
+                                           .issues = "https://github.com/Qilin1066/18Wheeler--QilinRecomp/issues"});
+        if (const auto found = qilin::find_sound_driver(disc.program)) driver_size = found->size;
+    }
+    if (!driver_size) rt::fatal("this boot program has no supported sound driver");
+    if (build && build->variable_fp_bank) rt::g_fp_call_mask = 3;
 
     // Static: run returns (a stop's report, the game's end) with the sound, interrupt and display
     // threads still using guest memory, and main ends the process without destructors. A local
@@ -207,13 +293,23 @@ int run(int argc, char** argv) {
     dreamcast::ta::map();
     dreamcast::map_sh4_peripherals();
     shinobi::map_rtc();
-    const shinobi::sound_cpu::Session sound_cpu(build->sound_driver_size);
+    const shinobi::sound_cpu::Session sound_cpu(driver_size);
     // CD audio from the image (none from a folder). Static, as the memory: the sound thread reads it to the end.
     static std::optional<shinobi::DiscAudio> cd_audio;
     if (disc.image) cd_audio.emplace(*disc.image);
     dreamcast::map_aica(cd_audio ? &*cd_audio : nullptr);
-    shinobi::set_bios_region('2', '1');  // a retail European console (Europe, PAL), as the disc is
+    // The console the disc is for: the build's (a retail European console, Europe and PAL, for the
+    // European disc); an unchecked build's from IP.BIN's areas (game_places.hpp's console_for_areas).
+    if (places) {
+        shinobi::set_bios_region(places->console_area, places->console_broadcast);
+    } else {
+        const wheeler::ConsoleRegion region = wheeler::console_for_areas(ip ? std::string_view(ip->area_symbols) : std::string_view());
+        shinobi::set_bios_region(region.area, region.broadcast);
+    }
     shinobi::install_bios(*disc.drive);
+    if (places) wheeler::install_console_settings(*places);
+    wheeler::use_game_places(places, build ? build->interrupt_entry : 0u);
+    if (places) wheeler::install_graphics_settings(*places);
     dreamcast::video::start();
     dreamcast::sound::start();
     // A GD-ROM DMA's end is the system bus's normal event 14 (0xA40), delivered at the next poll.
@@ -255,6 +351,8 @@ int run(int argc, char** argv) {
         }
 #if defined(QILIN_IOS)
         qilin::host::ios::show_fatal("The game reached something this port doesn't do yet.");
+#elif defined(__ANDROID__)
+        show_android("The game reached something this port doesn't do yet, and has stopped.");
 #endif
         return 2;
     }
@@ -284,8 +382,11 @@ std::string disc_in_documents() {
         std::error_code ec;
         for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
             const std::string name = qilin::utf8_path(it->path().filename());
-            // (Not "._" files: the Mac's resource forks, made by some copies.)
-            if (!name.empty() && name[0] != '.' && it->is_regular_file(ec) && qilin::GdRom::is_image(it->path()))
+            // (Not "._" files: the Mac's resource forks, made by some copies.) An entry whose type
+            // can't be read (a broken link) is passed over: its error is its own, not the folder's,
+            // which ended the scan there and hid the images after it.
+            std::error_code entry_error;
+            if (!name.empty() && name[0] != '.' && it->is_regular_file(entry_error) && qilin::GdRom::is_image(it->path()))
                 found.push_back(it->path());
         }
         std::sort(found.begin(), found.end());
@@ -331,6 +432,7 @@ char* g_args[3];
 
 int main(int argc, char** argv) {
     qilin::host::ios::start();
+    dreamcast::program::open_log();  // the build line first, even where no disc is found (run's call then does nothing)
     rt::on_fatal(qilin::host::ios::show_fatal);
     g_disc = disc_in_documents();
     if (qilin::host::ios::self_test()) {

@@ -40,6 +40,11 @@ cfg.json
 cfg.json.gz
 functions.json
 functions.json.gz
+# Captures of a run (pictures of the game, its sound, RAM dumps as ram_<n>.bin above): the smoke
+# runner's output folders (README: -OutputDirectory .\smoke-arcade), QILIN_SHOT and QILIN_WAV.
+/smoke-*/
+*.ppm
+*.wav
 
 # ---- Build output ----
 /build*/

@@ -12,7 +12,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 16.0 CACHE STRING "oldest iOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(18WheelerQilinRecomp VERSION 0.1.0 LANGUAGES C CXX)  # C: SDL3 and volk
+project(18WheelerQilinRecomp VERSION 0.2.3 LANGUAGES C CXX)  # C: SDL3 and volk
 
 # The runtime's fatal messages start with the game's short name, in every target that
 # compiles it.
@@ -131,7 +131,8 @@ endforeach()
 # wheeler/recomp/known_builds.cpp: the game's own builds and disc, the one part that isn't shared.
 add_library(qilin_disc STATIC recomp/src/gdrom.cpp recomp/src/bootfile.cpp recomp/src/sha256.cpp
     wheeler/recomp/known_builds.cpp)
-target_include_directories(qilin_disc PUBLIC recomp/src recomp/runtime)  # recomp/runtime: path.hpp, command_line.hpp
+# wheeler/recomp: game_places.hpp, the places of the port's own parts in each known build.
+target_include_directories(qilin_disc PUBLIC recomp/src recomp/runtime wheeler/recomp)  # recomp/runtime: path.hpp, command_line.hpp
 target_link_libraries(qilin_disc PRIVATE chdr-static qilin_warnings)
 if(WIN32)
     target_link_libraries(qilin_disc PUBLIC shell32)  # CommandLineToArgvW (command_line.hpp)
@@ -202,6 +203,11 @@ find_package(Threads REQUIRED)
 include(host/host.cmake)
 include(dreamcast/dreamcast.cmake)
 include(tools/shared/shared.cmake)  # the shared files' check, a test
+# The differential test's own checks, without QEMU or the game (tools/difftest/difftest_test.py):
+# its addresses are the known build's, and it reads the harness's results on every system.
+if(Python3_Interpreter_FOUND)
+    add_test(NAME difftest_test COMMAND Python3::Interpreter -B "${CMAKE_SOURCE_DIR}/tools/difftest/difftest_test.py")
+endif()
 qilin_dreamcast_tests(wheeler "18 Wheeler")
 if(QILIN_HOST)
     # The host layer and the settings menu: the game's name in messages, the window's title, the
@@ -222,11 +228,14 @@ if(QILIN_HOST)
     target_compile_definitions(dreamcast_hw PRIVATE QILIN_ASPECT_NOTE="Races are drawn wider for wider screens, and the HUD and menus keep their 4:3 shape.")
 
     # The sound chip's registers, DMA and mixer with the sound CPU's side (shinobi/src/sound_cpu.cpp),
-    # a stand-in for the lifted driver.
+    # a stand-in for the lifted driver. The fixture supplies its own clock,
+    # Maple and video entry points, so link only the hardware it exercises.
     add_executable(dreamcast_aica_test shinobi/tests/aica_test.cpp shinobi/src/sound_cpu.cpp recomp/runtime/bus.cpp
-        recomp/runtime/dispatch.cpp recomp/runtime/system.cpp)
-    target_include_directories(dreamcast_aica_test PRIVATE shinobi/src)
-    target_link_libraries(dreamcast_aica_test PRIVATE dreamcast_hw qilin_platform qilin_warnings Threads::Threads)
+        recomp/runtime/dispatch.cpp recomp/runtime/system.cpp dreamcast/src/aica.cpp dreamcast/src/sound.cpp
+        dreamcast/src/sh4.cpp dreamcast/src/pvr.cpp dreamcast/src/ta.cpp)
+    target_include_directories(dreamcast_aica_test PRIVATE shinobi/src dreamcast/src)
+    target_link_libraries(dreamcast_aica_test PRIVATE qilin_runtime qilin_disc qilin_host_wheeler
+        qilin_platform qilin_warnings Threads::Threads)
     add_test(NAME dreamcast_aica_test COMMAND dreamcast_aica_test)
     # Extra environment for the tests that draw (VAR=value;...). CI's sanitizer run preloads the
     # Vulkan driver, so the loader's dlclose at vkDestroyInstance doesn't unmap it before the leak
@@ -302,7 +311,7 @@ if(QILIN_HOST)
     # layers it calls and that call back into it (dreamcast_hw's calls into
     # game.cpp) link in any order. wheeler_game_archive is the same objects as an
     # archive, for the player kit's.
-    add_library(wheeler_game OBJECT wheeler/src/main.cpp wheeler/src/game.cpp shinobi/src/sound_cpu.cpp
+    add_library(wheeler_game OBJECT wheeler/src/main.cpp wheeler/src/game.cpp wheeler/src/graphics_settings.cpp shinobi/src/sound_cpu.cpp
         recomp/runtime/dispatch.cpp recomp/runtime/system.cpp recomp/runtime/bus.cpp)
     target_link_libraries(wheeler_game PUBLIC shinobi_hw dreamcast_hw qilin_disc qilin_runtime qilin_platform
                                           SDL3::SDL3-static Threads::Threads PRIVATE qilin_warnings)
@@ -316,8 +325,8 @@ if(QILIN_HOST)
         target_link_options(wheeler_game INTERFACE -Wl,--stack,8388608)
     endif()
     add_library(wheeler_game_archive STATIC $<TARGET_OBJECTS:wheeler_game>)
-    # (iOS: an app, linked by the iOS kit's Xcode project, tools/player-kit/check-ios-kit.sh.)
-    if(NOT QILIN_IOS)
+    # The mobile builds link the runtime through their player kits.
+    if(NOT QILIN_IOS AND NOT ANDROID)
         add_executable(wheeler_link_check tools/player-kit/link_check.cpp)
         target_link_libraries(wheeler_link_check PRIVATE wheeler_game)
     endif()
@@ -404,10 +413,21 @@ target_link_libraries(qilin_tests PRIVATE qilin_core qilin_runtime qilin_platfor
 target_include_directories(qilin_tests PRIVATE dreamcast/src wheeler/src)  # wheeler/src: the game's own tests (game_tests.inc)
 qilin_tool(qilin_tests)
 # The console's own hardware, alone (shinobi/tests/port_test.cpp): the real-time clock's and on-chip registers.
-add_executable(shinobi_port_test shinobi/tests/port_test.cpp recomp/runtime/dispatch.cpp recomp/runtime/system.cpp recomp/runtime/bus.cpp)
+# (dreamcast/src/clock.cpp: the clock rtc.cpp reads, which dreamcast_hw holds only with QILIN_HOST, as qilin_tests does.)
+add_executable(shinobi_port_test shinobi/tests/port_test.cpp dreamcast/src/clock.cpp recomp/runtime/dispatch.cpp recomp/runtime/system.cpp
+    recomp/runtime/bus.cpp)
+target_include_directories(shinobi_port_test PRIVATE dreamcast/src)
 target_link_libraries(shinobi_port_test PRIVATE qilin_runtime qilin_platform shinobi_hw qilin_warnings)
 add_test(NAME shinobi_port_test COMMAND shinobi_port_test)
 add_test(NAME qilin_tests COMMAND qilin_tests)
+# 18 Wheeler's side of the Dreamcast layer (wheeler/src/game.cpp) alone, over guest memory: the
+# race camera's widening, the cab's HUD placement, the interrupt entry's check and the known
+# build's entries (wheeler/tests/game_test.cpp). No host layer, no lifted code, no disc.
+add_executable(wheeler_game_test wheeler/tests/game_test.cpp wheeler/src/game.cpp recomp/runtime/dispatch.cpp
+    recomp/runtime/system.cpp recomp/runtime/bus.cpp)
+target_include_directories(wheeler_game_test PRIVATE dreamcast/src shinobi/src)
+target_link_libraries(wheeler_game_test PRIVATE qilin_runtime qilin_platform qilin_disc qilin_warnings Threads::Threads)
+add_test(NAME wheeler_game_test COMMAND wheeler_game_test)
 
 # Lifted code, run, with no game files: small SH-4 and ARM programs written for the purpose
 # (recomp/tests/lift_programs.hpp) are lifted by this build's qilin at build time, compiled as
