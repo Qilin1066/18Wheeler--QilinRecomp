@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-21
+
+- Expand Dreamcast disc detection and graphics controls.
+- Redact local profile paths in crash reports and GPU captures.
+
 ## [0.2.3] - 2026-12-18
 
 - In widescreen cab view, the rear-view picture stays inside the mirror frame.
