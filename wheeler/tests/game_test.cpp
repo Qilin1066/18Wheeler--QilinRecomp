@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "../src/console.hpp"
+#include "../src/graphics_settings.hpp"
 #include "bootfile.hpp"
 #include "game_places.hpp"
 #include "game.hpp"
@@ -258,6 +259,32 @@ void test_console() {
 
 }  // namespace
 
+void test_draw_distance(const wheeler::GamePlaces& places) {
+    constexpr uint32_t race_far = 0x8C052B08u;
+    constexpr uint32_t offset_race_far = 0x8C052B98u;
+    stf(race_far - 4, 0.3f);
+    stf(offset_race_far - 4, 0.3f);
+    constexpr uint32_t model_depth = 0x8C1CE924u, saved_depth = 0x8C4AB078u;
+    constexpr uint32_t view_depth = kViews + 0x54u;
+    constexpr uint32_t versus_depth = 0x8C1E9014u;
+    stf(model_depth, -230.0f);
+    stf(saved_depth, -230.0f);
+    rt::st32(kViews + 12, 1u);
+    stf(view_depth, -100.0f);
+    wheeler::set_draw_distance(places, 1, 16);
+    CHECK(ldf(race_far) == 4600.0f && ldf(offset_race_far) == 4600.0f);
+    CHECK(ldf(model_depth) == -3680.0f && ldf(saved_depth) == -3680.0f);
+    CHECK(ldf(view_depth) == -1600.0f && ldf(versus_depth) == -3680.0f);
+    CHECK(ldf(0x8C07D480u) == -3680.0f);
+    wheeler::set_draw_distance(places, 16, 2);
+    CHECK(ldf(model_depth) == -460.0f && ldf(view_depth) == -200.0f);
+    wheeler::set_draw_distance(places, 2, 1);
+    CHECK(ldf(race_far) == 3000.0f && ldf(offset_race_far) == 3000.0f);
+    CHECK(ldf(model_depth) == -230.0f && ldf(view_depth) == -100.0f);
+    CHECK(ldf(versus_depth) == -230.0f && ldf(0x8C07D480u) == -230.0f);
+    CHECK(ldf(race_far - 4) == 0.3f && ldf(offset_race_far - 4) == 0.3f);
+}
+
 // The known build's places (game_places.hpp, known_builds.cpp) are the ones the tests here
 // name, its natives are its replaced functions; and without places (an unchecked build) there is
 // no widescreen and the game's places aren't touched.
@@ -276,6 +303,7 @@ void test_game_places() {
     game::widen_to(2.0f);
     CHECK(rt::ld32(kAspect) == 0x3FAAAAABu && game::widening() == 1.0f);
     wheeler::use_game_places(places, build->interrupt_entry);
+    test_draw_distance(*places);
 }
 
 // An unchecked build's console, from IP.BIN's area symbols (main.cpp): an area and a broadcast

@@ -7,9 +7,15 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 namespace wheeler {
+
+struct DrawLimit {
+    uint32_t address;
+    float depth;
+};
 
 struct GamePlaces {
     std::string_view sha256;  // the game's program (1ST_READ.BIN), as its KnownBuild
@@ -22,6 +28,15 @@ struct GamePlaces {
     uint32_t aspect = 0, saved_aspect = 0, in_views = 0;
     uint32_t views = 0, view_size = 0;
     uint32_t planes = 0;
+    // The far-plane literals loaded by the normal and offset race cameras.
+    uint32_t race_far = 0, offset_race_far = 0;
+    float original_race_far = 0;
+    // Camera-space Z limits are negative in front of the camera. The game
+    // keeps an active limit and a copy it restores after drawing other views.
+    uint32_t model_depth = 0, saved_model_depth = 0;
+    std::span<const DrawLimit> draw_limits;
+    uint32_t view_depth_table = 0;
+    unsigned view_depth_count = 0;
     // The console the boot ROM says it is (shinobi::set_bios_region): its area ('0' Japan, '1'
     // the Americas, '2' Europe) and broadcast ('0' NTSC, '1' PAL), as the disc's region is.
     char console_area = '1', console_broadcast = '0';

@@ -3,6 +3,7 @@
 #include "bios.hpp"
 #include "console.hpp"
 #include "game_places.hpp"
+#include "graphics_settings.hpp"
 #include "system.hpp"
 
 #include <algorithm>
@@ -89,6 +90,42 @@ void install_console_settings(const GamePlaces& places) {
 void use_game_places(const GamePlaces* places, uint32_t interrupt_entry) {
     g_places = places;
     g_interrupt_entry = interrupt_entry;
+}
+
+void set_draw_distance(const GamePlaces& places, unsigned previous, unsigned multiplier) {
+    if (!places.model_depth) return;
+    const float old_scale = float(std::clamp(previous, 1u, kMaxDrawDistance));
+    const float scale = float(std::clamp(multiplier, 1u, kMaxDrawDistance));
+
+    // Keep the projection's far plane beyond the extended model cutoff.
+    constexpr float kRaceModelDistance = 230.0f;
+    const float far_plane = std::max(places.original_race_far, kRaceModelDistance * scale * 1.25f);
+    rt::st32(places.race_far, std::bit_cast<uint32_t>(far_plane));
+    rt::st32(places.offset_race_far, std::bit_cast<uint32_t>(far_plane));
+
+    for (const auto& limit : places.draw_limits)
+        rt::st32(limit.address, std::bit_cast<uint32_t>(limit.depth * scale));
+    // Ten Versus view presets contain a -230 cutoff at the end of each 24-byte record.
+    for (unsigned i = 0; i < places.view_depth_count; ++i)
+        rt::st32(places.view_depth_table + i * 0x18u, std::bit_cast<uint32_t>(-kRaceModelDistance * scale));
+
+    // Update cameras that already exist. Match only the scaled limits used by
+    // the race and its views, since other scenes supply their own cutoff.
+    const auto update_view = [old_scale, scale](uint32_t address) {
+        const float current = std::bit_cast<float>(rt::ld32(address));
+        for (const float depth : {-100.0f, -150.0f, -200.0f, -kRaceModelDistance}) {
+            if (current == depth * old_scale) {
+                rt::st32(address, std::bit_cast<uint32_t>(depth * scale));
+                return;
+            }
+        }
+    };
+    update_view(places.model_depth);
+    update_view(places.saved_model_depth);
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t view = places.views + i * places.view_size;
+        if (rt::ld32(view + 12) & 1u) update_view(view + 0x54u);
+    }
 }
 
 }  // namespace wheeler

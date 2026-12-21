@@ -8,11 +8,15 @@ In F1, tick **Original** to compare the original picture with your current displ
 
 **Supported release:** 18 Wheeler: American Pro Trucker (Europe), the European disc, product `MK-5106450`, version 1.700 (the recompiler's known build, `wheeler/recomp/known_builds.cpp`).
 
-**Files:** a `.cue` with its `.bin` tracks beside it, a `.gdi` with its track files beside it, or a `.chd` on its own. The download reads them where they are: nothing else is needed, and nothing is uploaded. Other kinds are refused: a `.cdi`, an `.iso`, or a `.zip`/`.7z` of the dump (unpack it first).
+**Files:** a GD-ROM `.cue` with its `.bin` files beside it, a `.gdi` with its track files beside it, or a `.chd` on its own. CUE tracks can share a single BIN file. The download reads them where they are: nothing else is needed, and nothing is uploaded. Other kinds are refused: a `.cdi`, an `.iso`, or a `.zip`/`.7z` of the dump (unpack it first).
 
 **Make one from your own console:** dump your own GD-ROM as a Redump-style dump (a `.cue` and one `.bin` per track); this repository has no dumping guide of its own.
 
 **Check your dump:** the launcher checks it as soon as you choose it, or run `qilin identify <disc.cue> --json` (exit 0 the right disc, or another release of the game, built unchecked; 3 another disc; 2 unreadable). It hashes the boot file, `1ST_READ.BIN` (loaded and entered at `0x8C010000`), whose SHA-256 must be `0cc3b6eae916cf98482f6effc7bf2964dfcd44ae9c2dc91c16e059185324f806`. The right disc: "This is 18 Wheeler: American Pro Trucker (Europe), MK-5106450 version 1.700: the right disc." Another game's disc: "This disc isn't a version this download knows…", naming what the disc says it is (product, version, region, kind of file) and what is needed.
+
+A reissue that names the game in IP.BIN can use a known build if IP.BIN points to a renamed, byte-identical copy of `1ST_READ.BIN`. The launcher stages it under the usual filename for recompilation.
+
+The boot filename in `IP.BIN` can use a different case or include an ISO version suffix such as `;1`. The launcher still checks the executable against the build it uses.
 
 **Other versions:** another region's or version's disc of 18 Wheeler (the USA or Japanese one), whose bootstrap (IP.BIN) names the game, is taken *unchecked*: identify answers exit 0, "a release of the game this port hasn't been checked with, so it is built unchecked", with its title, product, version, `1ST_READ.BIN`'s and IP.BIN's SHA-256 (also on standard error), and the launcher builds it with `qilin lift --unchecked` and `qilin armlift --unchecked`. It plays only as far as the recompiler's own analysis reaches, without widescreen and the port's other additions, and its sound works only if it carries the European build's sound driver byte for byte. When it stops, its message names the disc and its hashes: please [open an issue](https://github.com/Qilin1066/18Wheeler--QilinRecomp/issues) with it, so the release can be added. Saves are the game's, not the region's: one memory card (`memory_card_a1.bin`) in the one data folder (`wheeler`), whichever disc the game was built from.
 
@@ -21,6 +25,8 @@ In F1, tick **Original** to compare the original picture with your current displ
 The European GD-ROM boots on Windows and enters the opening Key West race. Testing has covered the race timeout, Continue retry, and the game's VMU Save and Load commands. The Key West audio capture no longer clips at full scale. Completed deliveries, audio fidelity against hardware, and game-specific enhancements still need validation. [Runtime bring-up](docs/startup.md)
 
 The shared renderer provides resolution scaling, MSAA, SMAA, FSR 1, anisotropic filtering, texture packs and CRT filters. The shared menu opens with F1, Esc or Back + Start. On a wider screen, races are drawn wider rather than stretched (F1's aspect ratio; [Widescreen](docs/startup.md#widescreen)): in the cab view the HUD's corner pieces move out to the screen's corners, and the menus keep their 4:3 shape. The game runs at its original frame rate.
+
+**F1 → Graphics → Draw distance** keeps race objects visible farther away. Choose Original (1x), 2x, 4x, 8x or 16x. The choice takes effect when you resume and is saved for the next launch. Higher settings can reduce performance.
 
 The CI and player-kit scripts target Windows x64, Linux x64 and ARM64, macOS Intel and Apple silicon, and an iOS kit built from macOS.
 

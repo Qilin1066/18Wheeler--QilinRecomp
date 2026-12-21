@@ -25,6 +25,7 @@
 #include "drive.hpp"
 #include "game.hpp"
 #include "game_places.hpp"
+#include "graphics_settings.hpp"
 #include "gdrom.hpp"
 #include "guest.hpp"
 #include "memory.hpp"
@@ -114,13 +115,16 @@ std::optional<std::vector<uint8_t>> read_whole(const std::filesystem::path& p, s
 
 // A file at the top of an extracted disc folder, its name matched without regard to case (the
 // disc's names are upper case; a copy's may not be, and the drive matches them so: drive.cpp).
-std::optional<std::vector<uint8_t>> read_in_folder(const std::filesystem::path& folder, std::string_view name, size_t limit) {
+std::optional<std::vector<uint8_t>> read_in_folder(const std::filesystem::path& folder, std::string_view name, size_t limit,
+                                                   bool* present = nullptr) {
     // (Stepped with an error code: a range-for's ++ throws on a read error, which nothing here catches.)
     std::error_code ec;
     for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string found = qilin::utf8_path(it->path().filename());
-        if (std::ranges::equal(found, name, [](char x, char y) { return std::toupper(static_cast<unsigned char>(x)) == y; }))
+        if (qilin::iso9660::same_path(found, name)) {
+            if (present) *present = true;
             return read_whole(it->path(), limit);
+        }
     }
     return std::nullopt;
 }
@@ -129,6 +133,7 @@ struct Disc {
     std::unique_ptr<qilin::GdRom> image;  // the player's disc image, when that's what was given
     std::unique_ptr<shinobi::Drive> drive;
     std::vector<uint8_t> program, ip_bin;
+    std::string program_name = "1ST_READ.BIN";
 };
 
 // The game and IP.BIN from the player's disc image (.cue, .gdi or .chd), or, for
@@ -138,15 +143,23 @@ Disc read_disc(const std::filesystem::path& path) {
     const std::string shown = qilin::utf8_path(path);  // for messages (a Windows path may be any text)
     std::error_code ec;
     if (std::filesystem::is_directory(path, ec)) {
-        auto program = read_in_folder(path, "1ST_READ.BIN", kRamEnd - kProgram);
-        if (!program || program->empty()) rt::fatal("%s: missing, oversized or unreadable 1ST_READ.BIN", shown.c_str());
-        d.program = std::move(*program);
         // Required, as the folder's drive requires it (drive.cpp): said here, with what it is.
         auto ip = read_in_folder(path, "IP.BIN", kProgram - kIpBin);
         if (!ip || ip->empty())
             rt::fatal("%s: missing, oversized or unreadable IP.BIN (an extracted disc folder needs the disc's 32 KB system area "
                       "as IP.BIN, beside 1ST_READ.BIN)", shown.c_str());
         d.ip_bin = std::move(*ip);
+        bool canonical_present = false;
+        auto program = read_in_folder(path, d.program_name, kRamEnd - kProgram, &canonical_present);
+        const auto bootstrap = qilin::IpBin::parse(d.ip_bin);
+        const auto boot = bootstrap ? qilin::iso9660::boot_name(bootstrap->boot_file) : std::string_view{};
+        if (!canonical_present && !boot.empty() && !qilin::iso9660::same_path(boot, "IP.BIN")) {
+            d.program_name = boot;
+            program = read_in_folder(path, d.program_name, kRamEnd - kProgram);
+        }
+        if (!program || program->empty())
+            rt::fatal("%s: missing, oversized or unreadable %s", shown.c_str(), d.program_name.c_str());
+        d.program = std::move(*program);
         std::string why;
         d.drive = shinobi::Drive::of_folder(path, why);
         if (!d.drive) rt::fatal("%s: %s", shown.c_str(), why.c_str());
@@ -159,18 +172,17 @@ Disc read_disc(const std::filesystem::path& path) {
     d.image = std::make_unique<qilin::GdRom>(std::move(*disc));
     auto files = d.image->files();
     if (!files) rt::fatal("%s: %s", shown.c_str(), files.error().c_str());
-    for (const qilin::GdFile& f : *files)
-        if (f.path == "1ST_READ.BIN") {
-            if (f.size > kRamEnd - kProgram) rt::fatal("%s: 1ST_READ.BIN is larger than RAM", shown.c_str());
-            auto bytes = d.image->read_file(f);
-            if (!bytes) rt::fatal("%s: 1ST_READ.BIN: %s", shown.c_str(), bytes.error().c_str());
-            d.program = std::move(*bytes);
-            break;
-        }
-    if (d.program.empty()) rt::fatal("%s: no 1ST_READ.BIN on this disc (is it 18 Wheeler?)", shown.c_str());
     auto ip = d.image->system_area();
     if (!ip) rt::fatal("%s: IP.BIN: %s", shown.c_str(), ip.error().c_str());
     d.ip_bin = std::move(*ip);
+    const auto bootstrap = qilin::IpBin::parse(d.ip_bin);
+    const auto* program = qilin::game_program(*files, "1ST_READ.BIN", bootstrap ? std::string_view(bootstrap->boot_file) : std::string_view{});
+    if (!program || program->size == 0) rt::fatal("%s: no game program on this disc", shown.c_str());
+    d.program_name = program->path;
+    if (program->size > kRamEnd - kProgram) rt::fatal("%s: %s is larger than RAM", shown.c_str(), program->path.c_str());
+    auto bytes = d.image->read_file(*program);
+    if (!bytes) rt::fatal("%s: %s: %s", shown.c_str(), program->path.c_str(), bytes.error().c_str());
+    d.program = std::move(*bytes);
     d.drive = shinobi::Drive::of_image(*d.image);
     return d;
 }
@@ -240,13 +252,13 @@ int run(int argc, char** argv) {
         std::string made_from = rt::g_lifted_sha256;
         if (const qilin::KnownBuild* b = qilin::known_build(rt::g_lifted_sha256))
             made_from += ": " + std::string(b->title) + ", " + std::string(b->product_number) + " " + std::string(b->version);
-        rt::fatal("%s: this disc's 1ST_READ.BIN (SHA-256 %s) isn't the one this build was made from (%s). Start the game with the "
+        rt::fatal("%s: this disc's %s (SHA-256 %s) isn't the one this build was made from (%s). Start the game with the "
                   "disc image it was built from, or build it again from this one.",
-                  argv[1], sha.c_str(), made_from.c_str());
+                  argv[1], disc.program_name.c_str(), sha.c_str(), made_from.c_str());
     }
     // What was started, for a report: the image or a development folder, and what it held.
-    rt::log("wheeler: %s (%s): 1ST_READ.BIN %zu bytes, the build's; IP.BIN %zu bytes", argv[1],
-            disc.image ? "disc image" : "extracted folder", disc.program.size(), disc.ip_bin.size());
+    rt::log("wheeler: %s (%s): %s %zu bytes, the build's; IP.BIN %zu bytes", argv[1],
+            disc.image ? "disc image" : "extracted folder", disc.program_name.c_str(), disc.program.size(), disc.ip_bin.size());
     const qilin::KnownBuild* build = qilin::known_build(sha);
     // Another build of the game than the port's (qilin lift --unchecked made it from this disc):
     // no places for the port's own parts (game_places.hpp), and every stop says what the disc is
@@ -261,7 +273,7 @@ int run(int argc, char** argv) {
         static const std::string title = ip ? ip->title : std::string(), product = ip ? ip->product_number : std::string(),
                                  version = ip ? ip->version : std::string();
         dreamcast::program::set_unchecked({.game = "18 Wheeler: American Pro Trucker", .title = title, .product = product,
-                                           .version = version, .boot_file = "1ST_READ.BIN", .boot_sha256 = sha, .ip_sha256 = ip_sha,
+                                           .version = version, .boot_file = disc.program_name, .boot_sha256 = sha, .ip_sha256 = ip_sha,
                                            .issues = "https://github.com/Qilin1066/18Wheeler--QilinRecomp/issues"});
         if (const auto found = qilin::find_sound_driver(disc.program)) driver_size = found->size;
     }
@@ -297,6 +309,7 @@ int run(int argc, char** argv) {
     shinobi::install_bios(*disc.drive);
     if (places) wheeler::install_console_settings(*places);
     wheeler::use_game_places(places, build ? build->interrupt_entry : 0u);
+    if (places) wheeler::install_graphics_settings(*places);
     dreamcast::video::start();
     dreamcast::sound::start();
     // A GD-ROM DMA's end is the system bus's normal event 14 (0xA40), delivered at the next poll.

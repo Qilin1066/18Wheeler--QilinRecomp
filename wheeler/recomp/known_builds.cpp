@@ -68,15 +68,24 @@ constexpr std::array<KnownBuild, 1> kKnownBuilds{{
      .sound_driver_sha256 = "b775b13ab0df29a93cf98f8aff3beb1b7637c1952018dab706e2b3ad4d5f9887"},
 }};
 
-// What the port's own parts work on in each build (game_places.hpp; wheeler/src/game.cpp has
-// what each is): Shinobi's settings queries (kRetailReplaced) and their work area, the race
-// camera's aspect and its saved copy, the split-screen views, the culling planes, and the console
-// the disc is for (a retail European one, PAL).
+// Values assigned by the race camera setup, the rear-view setup, and the
+// three model renderers that compare camera-space Z against their own literal.
+constexpr wheeler::DrawLimit kRetailDrawLimits[] = {
+    {0x8C059EE0u, -230.0f}, {0x8C067F6Cu, -230.0f}, {0x8C0693C4u, -150.0f},
+    {0x8C069444u, -150.0f}, {0x8C085AB4u, -230.0f}, {0x8C0882D4u, -230.0f},
+    {0x8C0BBA6Cu, -230.0f}, {0x8C077A18u, -100.0f}, {0x8C07B068u, -200.0f},
+    {0x8C07D480u, -230.0f}, {0x8C07D63Cu, -230.0f}, {0x8C07D93Cu, -230.0f},
+};
+
+// Per-build addresses for the settings queries, race cameras, views and draw distance.
 constexpr wheeler::GamePlaces kGamePlaces[] = {
     {.sha256 = "0cc3b6eae916cf98482f6effc7bf2964dfcd44ae9c2dc91c16e059185324f806",
      .settings_work_area = 0x8C217B5Cu, .get_language = 0x8C15C0E0u, .get_sound_mode = 0x8C15C000u, .set_sound_mode = 0x8C15BFA0u,
      .aspect = 0x8C1CE918u, .saved_aspect = 0x8C4AB080u, .in_views = 0x8C1EA69Cu, .views = 0x8C54ECC4u, .view_size = 0x78u,
-     .planes = 0x8C39F038u, .console_area = '2', .console_broadcast = '1'},
+     .planes = 0x8C39F038u, .race_far = 0x8C052B08u, .offset_race_far = 0x8C052B98u, .original_race_far = 3000.0f,
+     .model_depth = 0x8C1CE924u, .saved_model_depth = 0x8C4AB078u, .draw_limits = kRetailDrawLimits,
+     .view_depth_table = 0x8C1E9014u, .view_depth_count = 10,
+     .console_area = '2', .console_broadcast = '1'},
 };
 
 }  // namespace

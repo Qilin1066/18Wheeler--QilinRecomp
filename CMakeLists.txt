@@ -311,7 +311,7 @@ if(QILIN_HOST)
     # layers it calls and that call back into it (dreamcast_hw's calls into
     # game.cpp) link in any order. wheeler_game_archive is the same objects as an
     # archive, for the player kit's.
-    add_library(wheeler_game OBJECT wheeler/src/main.cpp wheeler/src/game.cpp shinobi/src/sound_cpu.cpp
+    add_library(wheeler_game OBJECT wheeler/src/main.cpp wheeler/src/game.cpp wheeler/src/graphics_settings.cpp shinobi/src/sound_cpu.cpp
         recomp/runtime/dispatch.cpp recomp/runtime/system.cpp recomp/runtime/bus.cpp)
     target_link_libraries(wheeler_game PUBLIC shinobi_hw dreamcast_hw qilin_disc qilin_runtime qilin_platform
                                           SDL3::SDL3-static Threads::Threads PRIVATE qilin_warnings)
