@@ -6,6 +6,8 @@ In F1, tick **Original** to compare the original picture with your current displ
 
 ## Your disc
 
+**Expanded disc inputs.** Multiple CUE tracks can share a single BIN file. The European disc is the pinned build. USA and Japanese editions can be identified and lifted in unchecked mode for development.
+
 **Supported release:** 18 Wheeler: American Pro Trucker (Europe), the European disc, product `MK-5106450`, version 1.700 (the recompiler's known build, `wheeler/recomp/known_builds.cpp`).
 
 **Files:** a GD-ROM `.cue` with its `.bin` files beside it, a `.gdi` with its track files beside it, or a `.chd` on its own. CUE tracks can share a single BIN file. The download reads them where they are: nothing else is needed, and nothing is uploaded. Other kinds are refused: a `.cdi`, an `.iso`, or a `.zip`/`.7z` of the dump (unpack it first).
