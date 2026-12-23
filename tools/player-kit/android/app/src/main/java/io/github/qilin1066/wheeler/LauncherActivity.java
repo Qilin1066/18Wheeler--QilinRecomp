@@ -139,6 +139,10 @@ public final class LauncherActivity extends Activity {
         File folder = new File(getFilesDir(), "qilin/wheeler");
         for (File f : new File[] { new File(folder, "wheeler.log"), new File(folder, "wheeler.old.log"), DeviceBuild.log(this) })
             if (f.isFile()) found.add(f);
+        // The settings the game ran with (its picture, controls and console language), after the
+        // logs: a report could say what happened but not with which settings. Only with a log.
+        File settings = new File(folder, "wheeler.ini");
+        if (!found.isEmpty() && settings.isFile()) found.add(settings);
         return found;
     }
     private void update() {
