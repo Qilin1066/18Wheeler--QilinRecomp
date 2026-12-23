@@ -26,9 +26,9 @@ The boot filename in `IP.BIN` can use a different case or include an ISO version
 
 The European GD-ROM boots on Windows and enters the opening Key West race. Testing has covered the race timeout, Continue retry, and the game's VMU Save and Load commands. The Key West audio capture no longer clips at full scale. Completed deliveries, audio fidelity against hardware, and game-specific enhancements still need validation. [Runtime bring-up](docs/startup.md)
 
-The shared renderer provides resolution scaling, MSAA, SMAA, FSR 1, anisotropic filtering, texture packs and CRT filters. The shared menu opens with F1, Esc or Back + Start. On a wider screen, races are drawn wider rather than stretched (F1's aspect ratio; [Widescreen](docs/startup.md#widescreen)): in the cab view the HUD's corner pieces move out to the screen's corners, and the menus keep their 4:3 shape. The game runs at its original frame rate.
+The shared renderer provides resolution scaling, MSAA, SMAA, FSR 1, anisotropic filtering, texture packs and CRT filters. The shared menu opens with F1, Esc or Back + Start. On a wider screen, races are drawn wider rather than stretched (F1's aspect ratio; [Widescreen](docs/startup.md#widescreen)): in the cab view and the chase view behind the truck the HUD's corner pieces move out to the screen's corners, in split-screen Versus each player's pieces move to their own view's corners, and the menus keep their 4:3 shape. The game runs at its original frame rate.
 
-**F1 → Graphics → Draw distance** keeps race objects visible farther away. Choose Original (1x), 2x, 4x, 8x or 16x. The choice takes effect when you resume and is saved for the next launch. Higher settings can reduce performance.
+**F1 → Graphics → Draw distance** keeps race objects visible farther away. Choose Original (1x), 2x, 4x, 8x or 16x. The choice takes effect when you resume and is saved in `wheeler.ini` (`draw_distance` under `[display]`) for the next launch; a `draw-distance.txt` from an earlier version is moved there on the first start. Higher settings can reduce performance.
 
 The CI and player-kit scripts target Windows x64, Linux x64 and ARM64, macOS Intel and Apple silicon, and an iOS kit built from macOS.
 

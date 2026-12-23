@@ -9,7 +9,10 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cmath>
+#include <optional>
+#include <string_view>
 
 namespace wheeler {
 
@@ -126,6 +129,36 @@ void set_draw_distance(const GamePlaces& places, unsigned previous, unsigned mul
         const uint32_t view = places.views + i * places.view_size;
         if (rt::ld32(view + 12) & 1u) update_view(view + 0x54u);
     }
+}
+
+std::optional<unsigned> parse_old_draw_distance(std::string_view text) {
+    const auto first = text.find_first_not_of(" \t\r\n");
+    if (first == text.npos) return std::nullopt;
+    text = text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
+    unsigned distance = 0;
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, distance);
+    if (result.ec != std::errc{} || result.ptr != end || distance < 1 || distance > kMaxDrawDistance) return std::nullopt;
+    // The settings file takes 1, 2, 4, 8 or 16, as the menu offers them: anything between is
+    // the next one down (3 was a draw distance the menu showed as "3x" and could not choose).
+    unsigned power = 1;
+    while (power * 2 <= distance) power *= 2;
+    return power;
+}
+
+namespace {
+unsigned g_applied_draw_distance = 1;  // what set_draw_distance last gave the game's places
+}  // namespace
+
+void apply_draw_distance(unsigned wanted) {
+    if (!g_places || !g_places->model_depth) return;
+    wanted = wanted >= 1 && wanted <= kMaxDrawDistance ? wanted : 1u;
+    if (g_applied_draw_distance == wanted) return;
+    // A blank can arrive during a mirror or split-screen pass. Let the guest
+    // restore its main camera before replacing the active and saved limits.
+    if (qilin::rt::ld32(g_places->in_views) != 0) return;
+    set_draw_distance(*g_places, g_applied_draw_distance, wanted);
+    g_applied_draw_distance = wanted;
 }
 
 }  // namespace wheeler
@@ -254,32 +287,51 @@ bool movie_playing() { return false; }
 // depth stay where the game draws them: the mirror (x 160-480, y 0-96),
 // which touches both top panels, and SHIFT UP! (192-432, 304-368), which
 // touches the speedometer; either would join the corners into one group in
-// the middle. Only for the cab's layout, recognised by its mirror's left
-// sprite at 160,0-416,96: any other view keeps the HUD in the middle 4:3.
+// the middle. For the race's layout, from the cab or the chase camera behind
+// the truck: recognised by the mirror's left sprite at 160,0-416,96 or the
+// speedometer's dial at 432,320-560,448. Versus, recognised by both players'
+// dials, moves each player's pieces to their own view's corners. Any other
+// scene keeps the HUD in the middle 4:3.
 bool menu_scene() { return false; }
 hud::Viewports hud_viewports(const ta::Scene& scene) {
     hud::Viewports out;
     if (!(widening() > 1.0f)) return out;
-    bool cab = false;
+    // The race HUD, from the cab or from behind the truck: the mirror's left sprite (the cab's)
+    // or the speedometer's dial (432,320-560,448, both views'). Versus: each player's dial in
+    // their own view (450,54-578,182 above, 450,310-578,438 below).
+    bool race = false, top_dial = false, bottom_dial = false;
     for (const ta::Strip& s : scene.strips(ta::kTranslucent)) {
         if (!s.sprite || s.count < 3 || size_t(s.first) + s.count > scene.vertices.size()) continue;
         const ta::Vertex* v = scene.vertices.data() + s.first;
+        if (!(v[0].z >= 1e16f)) continue;
         float x0 = v[0].x, x1 = v[0].x, y0 = v[0].y, y1 = v[0].y;
         for (uint32_t k = 1; k < s.count; ++k)
             x0 = std::min(x0, v[k].x), x1 = std::max(x1, v[k].x), y0 = std::min(y0, v[k].y), y1 = std::max(y1, v[k].y);
         const auto at = [](float a, float b) { return std::fabs(a - b) <= 1.0f; };
-        if (at(x0, 160.0f) && at(y0, 0.0f) && at(x1, 416.0f) && at(y1, 96.0f) && v[0].z >= 1e16f) {
-            cab = true;
-            break;
-        }
+        const auto is = [&](float left, float top, float right, float bottom) {
+            return at(x0, left) && at(y0, top) && at(x1, right) && at(y1, bottom);
+        };
+        race = race || is(160.0f, 0.0f, 416.0f, 96.0f) || is(432.0f, 320.0f, 560.0f, 448.0f);
+        top_dial = top_dial || is(450.0f, 54.0f, 578.0f, 182.0f);
+        bottom_dial = bottom_dial || is(450.0f, 310.0f, 578.0f, 438.0f);
     }
-    if (!cab) return out;
-    out.player[0] = out.safe[0] = {0.0f, 0.0f, 640.0f, 480.0f};
-    out.count = 1;
-    out.minimum_depth = 1e16f;
-    out.centred[0] = {160.0f, 0.0f, 320.0f, 96.0f};
-    out.views[0] = out.centred[0];
-    out.centred[1] = {192.0f, 304.0f, 240.0f, 64.0f};
+    if (race) {
+        out.player[0] = out.safe[0] = {0.0f, 0.0f, 640.0f, 480.0f};
+        out.count = 1;
+        out.minimum_depth = 1e16f;
+        out.centred[0] = {160.0f, 0.0f, 320.0f, 96.0f};
+        out.views[0] = out.centred[0];
+        out.centred[1] = {192.0f, 304.0f, 240.0f, 64.0f};
+    } else if (top_dial && bottom_dial) {
+        // Versus: the game's two views (x 32, width 576; y 0 and 256, height 224, docs/startup.md),
+        // each player's pieces to their own view's corners. The time and lap bar between the
+        // views (with its 1P and 2P markers) stays in the middle.
+        out.player[0] = out.safe[0] = {32.0f, 0.0f, 576.0f, 224.0f};
+        out.player[1] = out.safe[1] = {32.0f, 256.0f, 576.0f, 224.0f};
+        out.count = 2;
+        out.minimum_depth = 1e16f;
+        out.centred[0] = {96.0f, 190.0f, 448.0f, 104.0f};
+    }
     return out;
 }
 bool frame_rate_choice() { return false; }

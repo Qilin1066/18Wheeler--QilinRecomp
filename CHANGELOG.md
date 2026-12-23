@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- Widescreen: in the chase view behind the truck the HUD's corner pieces (the destination and time limit, the load and pay, the speedometer and gears) move out to the screen's corners, as in the cab view; they stayed in the middle 4:3.
+- Widescreen: in split-screen Versus each player's pay and speedometer move out to their own view's corners, which the game already draws wider; they stayed in the middle 4:3. The time and lap bar between the views stays in the middle.
+- The draw distance is a setting like the others: kept in `wheeler.ini` (`draw_distance` under `[display]`) and chosen on the settings menu's own Graphics page, instead of in a file of its own, `draw-distance.txt`, which deleting `wheeler.ini` for the defaults left behind and RecompLauncher couldn't see. An earlier version's `draw-distance.txt` is moved into `wheeler.ini` on the first start (a number the menu couldn't show, such as 3, becomes the next one down).
+- Android: the disc's boot program is taken as the desktop launcher takes it (`qilin extract --program`), so a reissue whose IP.BIN names a renamed copy of `1ST_READ.BIN` builds on the phone too; the build stopped at the extraction.
+- Android: "Save troubleshooting log" also saves the game's settings (`wheeler.ini`) after the logs.
+- RecompLauncher: the game's language and sound mode, the draw distance, the picture's shape (widescreen or 4:3), the internal resolution and vertical sync can be set from its settings, as well as full screen and volume.
+
 ## [0.2.4] - 2026-12-21
 
 - Expand Dreamcast disc detection and graphics controls.

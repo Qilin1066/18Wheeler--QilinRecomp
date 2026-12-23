@@ -166,10 +166,34 @@ void test_hud_viewports() {
     CHECK(out.views[0] == out.centred[0]);
     CHECK(out.centred[1].x == 192.0f && out.centred[1].y == 304.0f);  // SHIFT UP! stays
 
-    // Any other view (no mirror, or the mirror's place at the far plane): the HUD keeps its 4:3.
+    // Any other scene (no mirror or dial, or the mirror's place at the far plane): the HUD keeps its 4:3.
     dreamcast::ta::Scene chase;
     add_sprite(chase, 20.0f, 20.0f, 120.0f, 60.0f, 1.1e17f);
     CHECK(game::hud_viewports(chase).count == 0);
+    // From behind the truck (the chase camera): no mirror, but the speedometer's dial says it's
+    // the race's HUD, whose corners move out as the cab's do.
+    dreamcast::ta::Scene behind;
+    add_sprite(behind, 32.0f, 32.0f, 160.0f, 64.0f, 1e17f);
+    add_sprite(behind, 432.0f, 320.0f, 560.0f, 448.0f, 1e17f);
+    const auto behind_out = game::hud_viewports(behind);
+    CHECK(behind_out.count == 1 && behind_out.minimum_depth == 1e16f);
+    CHECK(behind_out.centred[1].x == 192.0f && behind_out.centred[1].width == 240.0f);  // SHIFT UP! stays
+    // Versus: both players' dials, each in their own view: two players, each view's pieces to
+    // its own corners, the time and lap bar between them left in the middle. One dial alone isn't it.
+    dreamcast::ta::Scene versus;
+    add_sprite(versus, 450.0f, 54.0f, 578.0f, 182.0f, 1e17f);
+    add_sprite(versus, 450.0f, 310.0f, 578.0f, 438.0f, 1e17f);
+    const auto versus_out = game::hud_viewports(versus);
+    CHECK(versus_out.count == 2);
+    CHECK(versus_out.player[0].y == 0.0f && versus_out.player[0].height == 224.0f && versus_out.player[0].x == 32.0f);
+    CHECK(versus_out.player[1].y == 256.0f && versus_out.safe[1] == versus_out.player[1]);
+    CHECK(versus_out.centred[0].y < 224.0f && versus_out.centred[0].y + versus_out.centred[0].height > 256.0f);
+    dreamcast::ta::Scene one_dial;
+    add_sprite(one_dial, 450.0f, 54.0f, 578.0f, 182.0f, 1e17f);
+    CHECK(game::hud_viewports(one_dial).count == 0);
+    dreamcast::ta::Scene dial_far;  // the dial's place at the far plane: not the HUD
+    add_sprite(dial_far, 432.0f, 320.0f, 560.0f, 448.0f, 1.0f);
+    CHECK(game::hud_viewports(dial_far).count == 0);
     dreamcast::ta::Scene distant;
     add_sprite(distant, 160.0f, 0.0f, 416.0f, 96.0f, 1.0f);
     CHECK(game::hud_viewports(distant).count == 0);
@@ -285,6 +309,37 @@ void test_draw_distance(const wheeler::GamePlaces& places) {
     CHECK(ldf(race_far - 4) == 0.3f && ldf(offset_race_far - 4) == 0.3f);
 }
 
+// The settings' draw distance, applied at a gameplay blank (graphics_settings.cpp): not while
+// the game draws its views (it holds a view's limit then), and anything out of range is the
+// original; draw-distance.txt's old number as the settings file takes it.
+void test_apply_draw_distance() {
+    constexpr uint32_t model_depth = 0x8C1CE924u;
+    stf(model_depth, -230.0f);
+    rt::st32(kInViews, 1);
+    wheeler::apply_draw_distance(4);
+    CHECK(ldf(model_depth) == -230.0f);  // between views: left for the next blank
+    rt::st32(kInViews, 0);
+    wheeler::apply_draw_distance(4);
+    CHECK(ldf(model_depth) == -920.0f);
+    wheeler::apply_draw_distance(4);  // unchanged: nothing written again
+    CHECK(ldf(model_depth) == -920.0f);
+    wheeler::apply_draw_distance(99);
+    CHECK(ldf(model_depth) == -230.0f);
+    wheeler::apply_draw_distance(0);
+    CHECK(ldf(model_depth) == -230.0f);
+
+    CHECK(wheeler::parse_old_draw_distance("4\n") == 4u);
+    CHECK(wheeler::parse_old_draw_distance("  16 \r\n") == 16u);
+    CHECK(wheeler::parse_old_draw_distance("3") == 2u);    // the menu couldn't show 3: the next one down
+    CHECK(wheeler::parse_old_draw_distance("15") == 8u);
+    CHECK(wheeler::parse_old_draw_distance("1") == 1u);
+    CHECK(!wheeler::parse_old_draw_distance("0"));
+    CHECK(!wheeler::parse_old_draw_distance("17"));
+    CHECK(!wheeler::parse_old_draw_distance(""));
+    CHECK(!wheeler::parse_old_draw_distance("4x"));
+    CHECK(!wheeler::parse_old_draw_distance("-4"));
+}
+
 // The known build's places (game_places.hpp, known_builds.cpp) are the ones the tests here
 // name, its natives are its replaced functions; and without places (an unchecked build) there is
 // no widescreen and the game's places aren't touched.
@@ -304,6 +359,7 @@ void test_game_places() {
     CHECK(rt::ld32(kAspect) == 0x3FAAAAABu && game::widening() == 1.0f);
     wheeler::use_game_places(places, build->interrupt_entry);
     test_draw_distance(*places);
+    test_apply_draw_distance();
 }
 
 // An unchecked build's console, from IP.BIN's area symbols (main.cpp): an area and a broadcast
