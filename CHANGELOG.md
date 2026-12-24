@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Settings and captures: the settings saved by F3, full screen (F11, Alt+Enter), closing the menu and the game's own sound option, and F9's capture for a report, are written on a thread of their own. They were written, with a sync to the disk, on the thread that presents the picture, which stopped while the disk worked (a moment for the settings, longer for a capture of several pictures). The newest settings are the ones written; a failure is still said in the menu and the log; quitting and a fatal stop wait for what is being written.
+- Saves: a fatal stop (an error message and the end) right after the game saved, or just after the settings changed, writes them before the end, as quitting does. They were lost.
 - Sound CPU (shared from Metropolis Street Racer): the driver's timer interrupt comes on time again, 1 to 4 samples after the timer's wrap on average on the Arcade route (62–73 % at once) instead of about 14 (a third of a millisecond). The thread wakes a little before the interrupt and waits the rest out without running the driver. That costs a little host time on Windows: the route's first 45 s take 0.38 of a host core, against 0.32 before.
 - Sound CPU: a slow-waking computer (wakes from a timed wait later than about 0.65 ms) no longer turns every idle wait of the sound driver into polling. A stopped game clock (the settings menu) no longer lets a driver held by its cycle budget run on a millisecond every quarter of a second.
 - Sound CPU (macOS, iOS): the driver's waits time out on the monotonic clock. Before, the system clock being set back (a time server's correction) could stall the sound driver for that long.
