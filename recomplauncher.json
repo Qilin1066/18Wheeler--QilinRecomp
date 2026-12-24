@@ -264,6 +264,50 @@
       ]
     },
     {
+      "id": "stick_deadzone",
+      "label": "Steering stick dead zone (percent)",
+      "in": "main",
+      "slider": {
+        "key": "controls/stick_deadzone",
+        "min": 0,
+        "max": 50,
+        "step": 1
+      }
+    },
+    {
+      "id": "rumble",
+      "label": "Rumble (Jump Pack)",
+      "in": "main",
+      "defaults": {
+        "controls/rumble": "true"
+      },
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "controls/rumble": "true"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "controls/rumble": "false"
+          }
+        }
+      ]
+    },
+    {
+      "id": "rumble_strength",
+      "label": "Rumble strength",
+      "in": "main",
+      "slider": {
+        "key": "controls/rumble_strength",
+        "min": 0,
+        "max": 100,
+        "step": 1
+      }
+    },
+    {
       "id": "volume",
       "label": "Volume",
       "in": "main",

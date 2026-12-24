@@ -296,7 +296,9 @@ int run(int argc, char** argv) {
     dreamcast::ta::map();
     dreamcast::map_sh4_peripherals();
     shinobi::map_rtc();
-    const shinobi::sound_cpu::Session sound_cpu(driver_size);
+    // Static, as the memory: run returns with the sound CPU's thread still going, and the chip
+    // stays hooked to it to the end (rt::end), not unhooked under that thread.
+    static const shinobi::sound_cpu::Session sound_cpu(driver_size);
     // CD audio from the image (none from a folder). Static, as the memory: the sound thread reads it to the end.
     static std::optional<shinobi::DiscAudio> cd_audio;
     if (disc.image) cd_audio.emplace(*disc.image);
