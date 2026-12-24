@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+- Android: "Back up saves" and "Restore saves" in the app write and read a zip of the memory card, flash memory, earlier saves and settings, for a new phone or before uninstalling; a restore can be undone at once.
+- Android: "Restore and restart" in the settings menu opens the game again; it only closed it.
+- Building the Android app tries again when a server refuses one of its downloads.
+- Settings menu: "Quit the game" asks first; "Copy details for a report", "Save a screenshot" and "Open the data folder" on the Game page; on Android the phone's Back button opens and closes the menu instead of leaving the game.
+- F12 saves the picture as a PNG in `screenshots/` in the data folder, unless F12 is one of your controls.
+- The window opens where and as large as you left it (maximized too), always within the screen, and can't be made too small to use.
+- New on the Game page, off unless you tick them: pause when another window has the focus, when the computer sleeps, and when a playing controller is disconnected.
+- After the computer has slept the game goes on where it was; its clock used to jump ahead by the whole time.
+- The "F1 or Esc: settings" hint shows at the game's first start only.
+- Controllers: the Share button, back paddles and touch pad can be bound; steering wheels SDL has no layout for work as a controller; a `gamecontrollerdb.txt` in the data folder or beside the game is read; on Linux a controller your account may not read is named, with what to install.
+- Alt+Enter works with the keypad's Enter too, and the picture follows the window's size while you drag its edge.
+- Sound: when it keeps running dry a little more is held ready until it is calm again, so it stops crackling; changing the volume can't hold up the game; two devices of the same name can be told apart.
+- Graphics: if the best graphics card's driver won't start, the next card is used; a processor-drawn one is taken last.
+- Graphics: without enough graphics memory for the internal resolution, MSAA, SMAA or FSR you chose, the game lowers it or goes without and says so, instead of ending.
+- Graphics: AMD FSR 1 no longer reads past the picture's edges when it sharpens (a wrong line of pixels there on some cards); textures share memory, so new scenes load with fewer hitches; without vsync a G-Sync or FreeSync display keeps following the game.
+- After a start that never showed a picture, the next one leaves other programs' Vulkan overlays out; `QILIN_VULKAN_LAYERS=off` always does.
+- Crash reports say what kind of crash it was and where, and on Windows a box gives the reason when the game was started without the launcher. The log names the computer, the graphics driver, overlays and the settings you changed, and says when the game has stood still for ten seconds.
+- Short of memory, the game waits a moment for it instead of ending at once.
+- Ctrl+C, closing the console window, or signing out ends the game properly, with the save being written finished; on Linux and macOS closing the terminal it writes to no longer kills it.
+- The settings file isn't written when nothing changed; an edit you make while the game runs is kept as `.edited`; a settings file that is a link stays one.
+- Building it yourself: a source file whose download is refused is tried again three times before the build stops.
 - The recompiler finds functions known only from a pointer in data that follow zero padding after a function nothing calls: the game's own test-stage menu (0x8C076E60) and two routines of its graphics library, any of which would have stopped the game if reached. From Metropolis Street Racer: also callbacks that set the next function's arguments and run on into it.
 - The mouse cursor hides after three seconds without the mouse over the game's window, and comes back when it moves, clicks or scrolls, or leaves the window (shared from Toy Commander).
 - Texture packs (shared from Toy Commander): a mip-mapped 16-bit texture has one name. The three texels stored before its smallest level, which nothing draws and the game never writes, are left out of its hash; they held whatever video memory had before, so the same texture was dumped under several names and a replacement matched only some of the time. A replacement saved under such a name is still used when those bytes match, as before.

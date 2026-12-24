@@ -26,7 +26,7 @@ The boot filename in `IP.BIN` can use a different case or include an ISO version
 
 The European GD-ROM boots on Windows and enters the opening Key West race. Testing has covered the race timeout, Continue retry, and the game's VMU Save and Load commands. The Key West audio capture no longer clips at full scale. Completed deliveries, audio fidelity against hardware, and game-specific enhancements still need validation. [Runtime bring-up](docs/startup.md)
 
-The shared renderer provides resolution scaling, MSAA, SMAA, FSR 1, anisotropic filtering, texture packs and CRT filters. The shared menu opens with F1, Esc or Back + Start. On a wider screen, races are drawn wider rather than stretched (F1's aspect ratio; [Widescreen](docs/startup.md#widescreen)): in the cab view and the chase view behind the truck the HUD's corner pieces move out to the screen's corners, in split-screen Versus each player's pieces move to their own view's corners, and the menus keep their 4:3 shape. The game runs at its original frame rate.
+The shared renderer provides resolution scaling, MSAA, SMAA, FSR 1, anisotropic filtering, texture packs and CRT filters. The shared menu opens with F1, Esc or Back + Start; F12 saves a screenshot. On a wider screen, races are drawn wider rather than stretched (F1's aspect ratio; [Widescreen](docs/startup.md#widescreen)): in the cab view and the chase view behind the truck the HUD's corner pieces move out to the screen's corners, in split-screen Versus each player's pieces move to their own view's corners, and the menus keep their 4:3 shape. The game runs at its original frame rate.
 
 **F1 → Graphics → Draw distance** keeps race objects visible farther away. Choose Original (1x), 2x, 4x, 8x or 16x. The choice takes effect when you resume and is saved in `wheeler.ini` (`draw_distance` under `[display]`) for the next launch; a `draw-distance.txt` from an earlier version is moved there on the first start. Higher settings can reduce performance.
 
@@ -50,7 +50,7 @@ Each release also has `18Wheeler--QilinRecomp-X.Y.Z-android.apk`, which builds t
 2. Open **18 Wheeler** and choose your disc: **Choose game (CHD file)** for a `.chd`, or **Choose a GDI or CUE folder** for the folder holding a `.gdi` or `.cue` and its track files (only the sheet and the tracks it names are copied; put them in a folder of their own, since Android doesn't let an app choose the Download folder itself). The app copies it into its own storage, so the device needs room for the image, and more for the build.
 3. Tap **Build game**, and keep the app on screen until it says **Ready to play** (the screen stays on meanwhile): the first build compiles the whole game on the device and takes a while. Then **Play**.
 
-Each release is signed with the same key, so a new APK installs over the one before, keeping your disc and saves (it then builds the game again for the new version); the earlier preview APK must be uninstalled first. Your saves and settings are in the app's own storage, which Android doesn't back up: uninstalling the app deletes them. If something goes wrong, **Save troubleshooting log** saves the game's logs and the build's in one file to send with a report.
+Each release is signed with the same key, so a new APK installs over the one before, keeping your disc and saves (it then builds the game again for the new version); the earlier preview APK must be uninstalled first. Your saves and settings are in the app's own storage, which Android doesn't back up: uninstalling the app deletes them. **Back up saves** writes them to a zip where you choose, and **Restore saves** reads it back. If something goes wrong, **Save troubleshooting log** saves the game's logs and the build's in one file to send with a report.
 
 ## Build and run
 
@@ -143,3 +143,7 @@ Shared files are changed in their master and copied here with `tools/shared/sync
 ## Base
 
 The project started from [MetropolisStreetRacer--QilinRecomp at `6a25055`](https://github.com/Qilin1066/MetropolisStreetRacer--QilinRecomp/commit/6a25055). See [THIRD_PARTY.md](THIRD_PARTY.md) for dependencies and licences.
+
+## Licence
+
+All rights reserved. No licence is granted for this project's own code or documentation: nobody may use, copy, change or distribute it without the owner's explicit written permission ([LICENSE](LICENSE)). Third-party parts keep their own licences: [THIRD_PARTY.md](THIRD_PARTY.md).
