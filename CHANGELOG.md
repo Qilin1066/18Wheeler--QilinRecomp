@@ -22,6 +22,8 @@
 - Android: the disc's boot program is taken as the desktop launcher takes it (`qilin extract --program`), so a reissue whose IP.BIN names a renamed copy of `1ST_READ.BIN` builds on the phone too; the build stopped at the extraction.
 - Android: "Save troubleshooting log" also saves the game's settings (`wheeler.ini`) after the logs.
 - RecompLauncher: the game's language and sound mode, the draw distance, the picture's shape (widescreen or 4:3), the internal resolution and vertical sync can be set from its settings, as well as full screen and volume.
+- RecompLauncher: the steering stick's dead zone, rumble on or off and its strength can be set from its settings too (`[controls]`'s `stick_deadzone`, `rumble` and `rumble_strength` in `wheeler.ini`), for a worn stick that drifts the truck.
+- Settings: taking an earlier version's `draw-distance.txt` into a `wheeler.ini` with a mistake in it no longer repairs the file silently before the game reads it, which hid the settings menu's word about the lines that went back to their defaults. The old file now waits until `wheeler.ini` reads cleanly.
 
 ## [0.2.4] - 2026-12-21
 

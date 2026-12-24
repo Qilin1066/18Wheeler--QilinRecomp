@@ -153,11 +153,12 @@ public final class LauncherActivity extends Activity {
         else getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (copying) { play.setEnabled(false); return; }
         boolean supported = hasVulkan13();
+        // (The imported folder listed once: this runs on the screen's thread at every return to it.)
         boolean imported = discFile(this).isFile();
         boolean ready = imported && DeviceBuild.ready(this);
         status.setText(!supported ? "This device needs a Vulkan 1.3 driver to play."
             : ready ? "Ready to play" : imported ? "Ready to build your game" : "Choose your game to get started");
-        choose.setText(discFile(this).isFile() ? "Change game (CHD file)" : "Choose game (CHD file)");
+        choose.setText(imported ? "Change game (CHD file)" : "Choose game (CHD file)");
         play.setText(DeviceBuild.installed(this) && !ready ? "Build game" : "Play");
         play.setEnabled(supported && imported);
     }
