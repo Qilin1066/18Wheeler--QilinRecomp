@@ -88,6 +88,7 @@ public final class LauncherTextTest {
         check(DeviceBuild.compileWorkers(16 * gb, gb / 2, 2, 40) == 1, "two cores: one");
         check(DeviceBuild.compileWorkers(0, 0, 8, 40) == 1, "nothing known: one");
         check(DeviceBuild.compileWorkers(16 * gb, gb / 2, 8, 2) == 2, "two files: two");
+        check(DeviceBuild.killed(137) && !DeviceBuild.killed(1) && !DeviceBuild.killed(0), "a compiler ended by a signal is told from one that failed");
         File log = File.createTempFile("build", ".log");
         try (Writer w = new FileWriter(log, StandardCharsets.UTF_8)) { for (int i = 1; i <= 20; ++i) w.write("line " + i + "\n\n"); }
         String tail = Report.lastLines(log, 3);

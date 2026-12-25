@@ -1,6 +1,7 @@
 package io.github.qilin1066.wheeler;
 
 import android.content.ContentResolver;
+import android.content.Context;
 import android.net.Uri;
 import android.provider.DocumentsContract;
 import java.io.BufferedReader;
@@ -24,6 +25,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.LongConsumer;
+import java.util.function.ToLongFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -134,11 +136,15 @@ final class DiscSet {
 
     // Room for `bytes` more in `folder`, with some to spare, or an error that says how much is needed.
     static void requireSpace(File folder, long bytes) throws IOException {
+        requireSpace(folder, bytes, File::getUsableSpace);
+    }
+    // `room`: how much is free where a folder is (DeviceBuild.freeSpace).
+    static void requireSpace(File folder, long bytes, ToLongFunction<File> room) throws IOException {
         if (bytes <= 0) return;
         File existing = folder;
         while (existing != null && !existing.exists()) existing = existing.getParentFile();
         if (existing == null) return;
-        long free = existing.getUsableSpace(), spare = 64L << 20;
+        long free = room.applyAsLong(existing), spare = 64L << 20;
         if (free > 0 && free < bytes + spare)
             throw new IOException("There isn't room for the disc on this device: it needs about " + megabytes(bytes + spare)
                 + " MB, and " + megabytes(free) + " MB is free. Free some space, then try again.");
@@ -167,7 +173,8 @@ final class DiscSet {
     }
 
     // Copies the folder's disc into target (a new directory) and returns the bytes copied.
-    static long copyFolder(ContentResolver resolver, Uri tree, File target, LongConsumer progress) throws IOException {
+    static long copyFolder(Context context, Uri tree, File target, LongConsumer progress) throws IOException {
+        ContentResolver resolver = context.getContentResolver();
         String root = DocumentsContract.getTreeDocumentId(tree);
         // Leniently: only the disc's own files must be there once and copyable by name; anything
         // else in the folder (a cloud drive's duplicates, a name with a slash) is left alone.
@@ -202,7 +209,8 @@ final class DiscSet {
         long total = 0;
         for (DocumentTree.Entry entry : copy.values())
             total += entry == sheet && sheetData != null ? sheetData.length : Math.max(entry.size, 0);
-        requireSpace(target, total);
+        requireSpace(target, total, folder -> DeviceBuild.freeSpace(context, folder));
+        DeviceBuild.makeRoom(context, target.getAbsoluteFile().getParentFile(), total);
         Files.createDirectory(target.toPath());
         byte[] buffer = new byte[1024 * 1024];
         long copied = 0;
@@ -216,6 +224,7 @@ final class DiscSet {
                  OutputStream out = Files.newOutputStream(destination.toPath(),
                      StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
                 for (int n; (n = in.read(buffer)) != -1;) {
+                    if (Thread.interrupted()) throw new java.io.InterruptedIOException("Stopped.");
                     out.write(buffer, 0, n);
                     long before = copied / (8 << 20);
                     copied += n;
