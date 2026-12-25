@@ -140,6 +140,8 @@ Development switches, read at start-up. Those marked *set* are on when the varia
 
 Shared files are changed in their master and copied here with `tools/shared/sync.py`; the test `shared_files_check` fails when a copy differs ([docs/shared-code.md](docs/shared-code.md)).
 
+Before changing anything, read [docs/shared-lessons.md](docs/shared-lessons.md): how faults are found, how improvements are judged, and what each fault taught, for all 18 sister ports.
+
 ## Base
 
 The project started from [MetropolisStreetRacer--QilinRecomp at `6a25055`](https://github.com/Qilin1066/MetropolisStreetRacer--QilinRecomp/commit/6a25055). See [THIRD_PARTY.md](THIRD_PARTY.md) for dependencies and licences.
