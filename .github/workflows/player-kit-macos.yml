@@ -81,7 +81,7 @@ jobs:
       - name: The game (tools/game.conf)
         env:
           GAME: ${{ matrix.game }}
-        run: sh tools/player-kit/game-info.sh env "$GAME" | tee -a "$GITHUB_ENV"
+        run: sh tools/player-kit/game-info.sh env "$GAME" >> "$GITHUB_ENV"
       - name: Compiler messages as annotations
         run: echo "::add-matcher::.github/matchers/compilers.json"
       - name: Get MoltenVK for iOS and the Simulator (pinned, checked)
@@ -131,7 +131,7 @@ jobs:
       - name: The game (tools/game.conf)
         env:
           GAME: ${{ matrix.game }}
-        run: sh tools/player-kit/game-info.sh env "$GAME" | tee -a "$GITHUB_ENV"
+        run: sh tools/player-kit/game-info.sh env "$GAME" >> "$GITHUB_ENV"
       - name: Compiler messages as annotations
         run: echo "::add-matcher::.github/matchers/compilers.json"
       - name: Get MoltenVK and the licences (pinned, checked)
@@ -194,7 +194,7 @@ jobs:
       - name: The game (tools/game.conf)
         env:
           GAME: ${{ matrix.game }}
-        run: sh tools/player-kit/game-info.sh env "$GAME" | tee -a "$GITHUB_ENV"
+        run: sh tools/player-kit/game-info.sh env "$GAME" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
         with:
           pattern: ${{ env.PACKAGE }}-*-macos
@@ -226,7 +226,7 @@ jobs:
       - name: The game (tools/game.conf)
         env:
           GAME: ${{ matrix.game }}
-        run: sh tools/player-kit/game-info.sh env "$GAME" | tee -a "$GITHUB_ENV"
+        run: sh tools/player-kit/game-info.sh env "$GAME" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
         with:
           pattern: ${{ env.PACKAGE }}-*-macos
@@ -250,7 +250,7 @@ jobs:
           # created here first, the release said nothing of the other downloads (they only
           # upload to a release that's there).
           notes=$(printf '%s\n\n%s\n%s\n%s\n%s\n\n%s\n\n%s' \
-            "You need your own disc, $DISC, as a .cue with its .bin tracks, a .gdi or a .chd (not a .cdi, an .iso or a .zip/.7z). Another region's or version's disc of the game (the USA or Japanese one) is taken unchecked: the port hasn't been checked with it, and it plays only as far as the recompiler's own analysis reaches, without widescreen and the port's other additions." \
+            "You need your own disc, $DISC, as a .cue with its .bin tracks, a .gdi or a .chd (not a .cdi, an .iso or a .zip/.7z). Another region's or version's disc of the game (the USA or Japanese one) gives an experimental build: the port has no description of it, so it plays only as far as the recompiler's own analysis reaches, without widescreen and the port's other additions." \
             "- Windows: $PACKAGE-$VERSION-windows-x64.zip. Unzip it, open the folder and double-click Play $TITLE.exe." \
             "- Linux x86-64: $PACKAGE-$VERSION-linux-x86_64.tar.gz. Unpack it and double-click Play $TITLE." \
             "- Linux ARM64: $PACKAGE-$VERSION-linux-arm64.tar.gz, the same for 64-bit ARM computers." \
