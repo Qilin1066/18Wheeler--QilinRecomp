@@ -26,12 +26,12 @@ final class DeviceRecipe {
         // --program, as the desktop launcher's step (tools/game.conf): a reissue whose IP.BIN names
         // a renamed, byte-identical copy of the boot file is staged as 1ST_READ.BIN; --file asked
         // for that name alone and stopped on such a disc.
-        DeviceBuild.run(context, stage, "Disc extraction", List.of(qilin,
-            "extract", disc.getPath(), "--program", "1ST_READ.BIN", "--out", extract.toString()));
+        DeviceBuild.runAgain(context, stage, "Disc extraction", List.of(qilin,
+            "extract", disc.getPath(), "--program", "1ST_READ.BIN", "--out", extract.toString()), extract);
         String program = extract.resolve("1ST_READ.BIN").toString();
         // --unchecked, as the desktop launcher's steps (tools/game.conf): another release, which the
         // disc check takes as unchecked; the known build ignores it.
-        DeviceBuild.run(context, stage, "Game recompiler", List.of(qilin, "lift", program, "--out", output.toString(), "--unchecked"));
-        DeviceBuild.run(context, stage, "Audio recompiler", List.of(qilin, "armlift", program, "--out", output.toString(), "--unchecked"));
+        DeviceBuild.runAgain(context, stage, "Game recompiler", List.of(qilin, "lift", program, "--out", output.toString(), "--unchecked"), output);
+        DeviceBuild.runAgain(context, stage, "Audio recompiler", List.of(qilin, "armlift", program, "--out", output.toString(), "--unchecked"), null);
     }
 }
