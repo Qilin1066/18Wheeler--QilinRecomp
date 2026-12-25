@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 - RecompLauncher shows a copy of the European disc that matches Redump's record (a `.cue` with one `.bin` per track) as verified.
+- Sound on a device of a low rate, above all a Bluetooth headset whose microphone is in use, no longer has false notes and hiss in it: what such a device can't play came back mirrored, as loud as it was. On every other device the sound is exactly as before.
+- The downloads hold the full licence texts of the Vulkan headers, beside the file that only names them.
+- macOS: packaging the app and the iPad app starts as many compilers at once as the Mac has cores, not one for every file.
 
 ## [0.3.1] - 2026-12-25
 
