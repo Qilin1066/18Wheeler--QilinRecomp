@@ -18,6 +18,13 @@
             "cue"
           ]
         }
+      ],
+      "dumps": [
+        {
+          "name": "18 Wheeler: American Pro Trucker (Europe)",
+          "size": 1186819200,
+          "crc32": "165e9cce"
+        }
       ]
     },
     {

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- RecompLauncher shows a copy of the European disc that matches Redump's record (a `.cue` with one `.bin` per track) as verified.
+
 ## [0.3.1] - 2026-12-25
 
 - Windows: a memory card that a virus scanner or a cloud folder is using at that moment is waited for, two seconds at most, where the game stopped at once with a message.
