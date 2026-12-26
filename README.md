@@ -44,7 +44,7 @@ The download's `README.txt` has the details: what each system needs (Vulkan 1.3 
 
 ### Android
 
-Each release also has `18Wheeler--QilinRecomp-X.Y.Z-android.apk`, which builds the game on the phone or tablet from your own disc, with no PC. It needs Android 13 or newer, a 64-bit ARM processor and a Vulkan 1.3 driver (the app says so if the device has none), and a game controller to play: there are no touch controls.
+Each release also has `18Wheeler--QilinRecomp-X.Y.Z-android.apk`, which builds the game on the phone or tablet from your own disc, with no PC. It needs Android 13 or newer, a 64-bit ARM processor and a Vulkan 1.3 driver (the app says so if the device has none). Play with a game controller; without a controller, touch the screen and the Dreamcast controller is drawn on it (its size and a left-handed layout are in the settings menu, which the cog at the top opens).
 
 1. Install the APK (Android asks you to allow installs from the browser or file manager you opened it with).
 2. Open **18 Wheeler** and choose your disc: **Choose game (CHD file)** for a `.chd`, or **Choose a GDI or CUE folder** for the folder holding a `.gdi` or `.cue` and its track files (only the sheet and the tracks it names are copied; put them in a folder of their own, since Android doesn't let an app choose the Download folder itself). The app copies it into its own storage, so the device needs room for the image, and more for the build.
