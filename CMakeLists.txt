@@ -435,7 +435,7 @@ add_test(NAME wheeler_game_test COMMAND wheeler_game_test)
 # The native routine for the scene's points (wheeler/src/points.cpp): its vectors against the same
 # file without them, on random strips.
 add_library(wheeler_points_scalar OBJECT wheeler/src/points.cpp)
-target_compile_definitions(wheeler_points_scalar PRIVATE QILIN_POINTS_SCALAR)
+target_compile_definitions(wheeler_points_scalar PRIVATE QILIN_VECTORS_SCALAR)
 target_include_directories(wheeler_points_scalar PRIVATE wheeler/recomp)
 target_link_libraries(wheeler_points_scalar PRIVATE qilin_runtime qilin_warnings)
 add_executable(wheeler_points_test wheeler/tests/points_test.cpp wheeler/src/points.cpp $<TARGET_OBJECTS:wheeler_points_scalar>)

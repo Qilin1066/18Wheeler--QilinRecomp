@@ -123,6 +123,7 @@ void bus_write(uint32_t a, uint32_t v, unsigned n) {
     std::memcpy(g_store_queues + (a & 0x3Cu), &v, 4);
 }
 void bus_store32(uint32_t a, uint32_t v) { bus_write(a, v, 4); }
+void bus_store_pair(uint32_t a, uint32_t low, uint32_t high) { bus_write(a, low, 4), bus_write(a + 4, high, 4); }
 void bus_flush_store_queue(uint32_t a, uint32_t) {
     uint32_t w[8];
     std::memcpy(w, g_store_queues + (a & 32u), 32);
