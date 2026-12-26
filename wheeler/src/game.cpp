@@ -205,6 +205,8 @@ void set_console(unsigned language, bool stereo) {
     shinobi::set_bios_language(language);  // stops for anything but 0 to 5
     wheeler::g_language = language, wheeler::g_sound = stereo ? 0u : 1u;
 }
+// (English only is known of the USA disc: the player chooses another themselves.)
+bool has_language(unsigned language) { return language == 1; }
 void on_sound_mode(void (*save)(bool stereo)) { wheeler::g_save_sound_mode = save; }
 // The 3D camera widened for the screen (game.hpp). The game has no screen
 // mode of its own: its perspective setup (0x8C157AE0: angle, aspect
