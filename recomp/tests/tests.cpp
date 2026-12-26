@@ -1316,6 +1316,13 @@ void test_floating_point() {
     using namespace qilin::rt;
     const auto bits = [](float f) { return std::bit_cast<uint32_t>(f); };
     // DN = 1: denormalised inputs are zero, and so are denormalised results.
+    // An operand and a result at every exponent, both signs: the short ways are flush's.
+    for (uint32_t high = 0; high < 0x200; ++high)
+        for (const uint32_t low : {0u, 1u, 0x3FFFFFu, 0x400000u, 0x7FFFFFu}) {
+            const uint32_t v = high << 23 | low;
+            const bool nan = (v & 0x7FFFFFFFu) > 0x7F800000u;
+            CHECK(in(v) == flush(v) && out(f32(v)) == (nan ? kDefaultNan : flush(v)));
+        }
     CHECK(fadd(0x00800000u, 0x00000001u) == 0x00800000u);
     CHECK(fadd(0x80000001u, 0x00000000u) == 0x00000000u);  // -0 + +0
     CHECK(fsub(0x00800001u, 0x00800000u) == 0);            // 2^-149: denormal
@@ -1507,8 +1514,8 @@ void test_lifter_floating_point() {
     };
     // Single precision in the entry mode.
     const LiftResult single = lift({0xF210, 0xF225, 0x000B, 0x0009});  // fadd fr1,fr2 ; fcmp/gt fr2,fr2 ; rts ; nop
-    CHECK(single.ok && single.code.contains("c.fr[0][2] = rt::fadd(c.fr[0][2], c.fr[0][1]);"));
-    CHECK(single.code.contains("t = rt::fcmp_gt(c.fr[0][2], c.fr[0][2]);"));
+    CHECK(single.ok && single.code.contains("fr[2] = rt::fadd(fr[2], fr[1]);"));
+    CHECK(single.code.contains("t = rt::fcmp_gt(fr[2], fr[2]);"));
     // A register compared with itself is written as its known result (Clang refuses r1 == r1 under -Werror).
     const LiftResult same = lift({0x3110, 0x3227, 0x3212, 0x000B, 0x0009});  // cmp/eq r1,r1 ; cmp/gt r2,r2 ; cmp/hs r1,r2 ; rts ; nop
     CHECK(same.ok && same.code.contains("t = 1u; /* cmp/eq of a register with itself */") &&
@@ -1524,23 +1531,32 @@ void test_lifter_floating_point() {
     const LiftResult dbl = lift({0x006A, 0xD105, 0x201B, 0x406A, 0xF420, 0x006A, 0xD103, 0x2019, 0x406A, 0xF210,
                                  0x000B, 0x0009, 0x0000, 0x0008, 0xFFFF, 0xFFF7});
     CHECK(dbl.ok);
-    CHECK(dbl.code.contains("rt::set64(c.fr[0], 4, rt::dadd(rt::get64(c.fr[0], 4), rt::get64(c.fr[0], 2)));"));
+    CHECK(dbl.code.contains("rt::set64(fr, 4, rt::dadd(rt::get64(fr, 4), rt::get64(fr, 2)));"));
     CHECK(dbl.code.contains("rt::lds_fpscr(c.fpscr, r0, 0x8c010006u);"));
-    CHECK(dbl.code.contains("c.fr[0][2] = rt::fadd(c.fr[0][2], c.fr[0][1]);"));
+    CHECK(dbl.code.contains("fr[2] = rt::fadd(fr[2], fr[1]);"));
     // fschg: 64-bit moves, DR for an even register and XD for an odd one.
     // fschg ; fmov dr2,xd4 ; fmov @r4,dr6 ; fmov xd2,@-r15 ; fschg ; rts ; nop
     const LiftResult pairs = lift({0xF3FD, 0xF52C, 0xF648, 0xFF3B, 0xF3FD, 0x000B, 0x0009});
     CHECK(pairs.ok);
     CHECK(pairs.code.contains("c.fpscr ^= rt::kFpscrSz;"));
-    CHECK(pairs.code.contains("{ const uint32_t hi = c.fr[0][2], lo = c.fr[0][3]; c.fr[1][4] = hi; c.fr[1][5] = lo; }"));
-    CHECK(pairs.code.contains("rt::ld_pair(r4, c.fr[0], 6);"));
+    CHECK(pairs.code.contains("{ const uint32_t hi = fr[2], lo = fr[3]; c.fr[1][4] = hi; c.fr[1][5] = lo; }"));
+    CHECK(pairs.code.contains("rt::ld_pair(r4, fr, 6);"));
     CHECK(pairs.code.contains("rt::st_pair(r15 - 8, c.fr[1], 2); r15 -= 8;"));
     // frchg: the banks swap. frchg ; fmov fr1,fr0 ; frchg ; rts ; nop
     const LiftResult banks = lift({0xFBFD, 0xF01C, 0xFBFD, 0x000B, 0x0009});
-    CHECK(banks.ok && banks.code.contains("c.fr[1][0] = c.fr[1][1];") && banks.code.contains("c.fpscr ^= rt::kFpscrFr;"));
+    CHECK(banks.ok && banks.code.contains("fr[0] = fr[1];") && banks.code.contains("c.fpscr ^= rt::kFpscrFr;"));
     const LiftResult runtime_banks = lift({0xF3FD, 0xF52C, 0xF3FD, 0x000B, 0x0009}, true);
-    CHECK(runtime_banks.ok && runtime_banks.code.contains("c.fr[c.fpscr >> 21 & 1u][2]") &&
-          runtime_banks.code.contains("c.fr[1u ^ (c.fpscr >> 21 & 1u)][4]"));
+    CHECK(runtime_banks.ok && runtime_banks.code.contains("hi = fr[2]") &&
+          runtime_banks.code.contains("rt::fp_other_bank(c)[4]"));
+    // The registers are locals: a call or a return stores those the function may have changed, and
+    // the code after a call reads all it names again.
+    // sts.l pr,@-r15 ; fadd fr1,fr2 ; jsr @r1 ; nop ; fadd fr3,fr4 ; lds.l @r15+,pr ; rts ; nop
+    const LiftResult kept = lift({0x4F22, 0xF210, 0x410B, 0x0009, 0xF430, 0x4F26, 0x000B, 0x0009});
+    CHECK(kept.ok);
+    const size_t called = kept.code.find("rt::call(c, "), back = kept.code.find("QILIN_FIN", called);
+    const size_t first = kept.code.find("b[2] = fr[2];"), last = kept.code.rfind("b[4] = fr[4];");
+    CHECK(called != std::string::npos && back != std::string::npos && first < called && last != std::string::npos && last > back);
+    CHECK(kept.code.find("b[4] = fr[4];") == last && !kept.code.contains("b[1] = fr[1];") && !kept.code.contains("b[3] = fr[3];"));
     rt::g_fp_call_mask = 3;
     rt::expect_fp_mode(rt::kFpscrFr, 0, 0x8C010002u);
     bool size_stopped = false;
@@ -1554,14 +1570,14 @@ void test_lifter_floating_point() {
     // fipr, ftrv, fsca, fmac.
     const LiftResult vector = lift({0xF4ED, 0xF9FD, 0xF2FD, 0xF21E, 0x000B, 0x0009});
     CHECK(vector.ok);
-    CHECK(vector.code.contains("c.fr[0][7] = rt::fipr(c.fr[0], 0, 4);"));
-    CHECK(vector.code.contains("rt::ftrv(c.fr[1], c.fr[0], 8);"));
-    CHECK(vector.code.contains("rt::fsca(c.fpul, c.fr[0], 2);"));
-    CHECK(vector.code.contains("c.fr[0][2] = rt::fmac(c.fr[0][0], c.fr[0][1], c.fr[0][2]);"));
+    CHECK(vector.code.contains("fr[7] = rt::fipr(fr, 0, 4);"));
+    CHECK(vector.code.contains("rt::ftrv(c.fr[1], fr, 8);"));
+    CHECK(vector.code.contains("rt::fsca(c.fpul, fr, 2);"));
+    CHECK(vector.code.contains("fr[2] = rt::fmac(fr[0], fr[1], fr[2]);"));
     // A mode the analysis can't prove: the mode is read at run time. lds r4,fpscr ; fadd fr1,fr2 ; rts ; nop
     const LiftResult unknown = lift({0x446A, 0xF210, 0x000B, 0x0009});
     CHECK(unknown.ok);
-    CHECK(unknown.code.contains("switch (c.fpscr >> 19 & 5u) { case 0u: { c.fr[0][2] = rt::fadd(c.fr[0][2], c.fr[0][1]); } break; "));
+    CHECK(unknown.code.contains("switch (c.fpscr >> 19 & 5u) { case 0u: { fr[2] = rt::fadd(fr[2], fr[1]); } break; "));
     CHECK(unknown.code.contains("case 5u: { "));  // double precision, bank 1
     CHECK(unknown.dynamic && !unknown.keeps_mode);
     // Defined in one precision only: the other's case stops, not the single-precision code run
@@ -1571,7 +1587,7 @@ void test_lifter_floating_point() {
     CHECK(self_move.ok && self_move.code.contains("; /* mov of a register to itself */") && !self_move.code.contains("r4 = r4;"));
     const LiftResult one_precision = lift({0x446A, 0xF21E, 0xF2AD, 0x000B, 0x0009});
     CHECK(one_precision.ok && one_precision.dynamic);
-    CHECK(one_precision.code.contains("case 0u: { c.fr[0][2] = rt::fmac(c.fr[0][0], c.fr[0][1], c.fr[0][2]); } break; case 1u: { rt::fp_mode_stop("));
+    CHECK(one_precision.code.contains("case 0u: { fr[2] = rt::fmac(fr[0], fr[1], fr[2]); } break; case 1u: { rt::fp_mode_stop("));
     CHECK(one_precision.code.contains("case 0u: { rt::fp_mode_stop(") && one_precision.code.contains("rt::fcnvsd(c.fpul)"));
     // Returning in another mode is no longer a refusal: fschg ; rts ; nop is lifted as it is, and
     // marked for indirect callers to check.
