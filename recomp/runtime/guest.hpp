@@ -364,20 +364,13 @@ inline uint64_t flush(uint64_t b) { return (b & 0x7FF0000000000000ull) ? b : b &
 inline uint32_t in(uint32_t b) { return b; }
 inline uint64_t in(uint64_t b) { return b; }
 #else
-// An operand: a denormalised one as zero. As good as none are, so they go behind a branch the
-// processor foresees, and the value stays in its register (the same bits as flush(b)).
-inline uint32_t in(uint32_t b) {
-    if ((b & 0x7FFFFFFFu) - 1u < 0x007FFFFFu) [[unlikely]] return b & 0x80000000u;
-    return b;
-}
+inline uint32_t in(uint32_t b) { return flush(b); }
 inline uint64_t in(uint64_t b) { return flush(b); }
 #endif
 // A result: denormalised results are zero, any NaN is the default NaN.
 inline uint32_t out(float f) {
-    const uint32_t b = b32(f);
-    // An exponent of 255 (infinity, NaN) or 0 (zero, denormalised) in one test.
-    if ((((b >> 23) + 1u) & 0xFFu) <= 1u) [[unlikely]] return f != f ? kDefaultNan : flush(b);
-    return b;
+    if (f != f) return kDefaultNan;
+    return flush(b32(f));
 }
 inline uint64_t out(double d) {
     if (d != d) return kDefaultNan64;
@@ -463,20 +456,9 @@ inline uint32_t frame_step(unsigned site, uint32_t n) {
     return static_cast<uint32_t>(static_cast<int64_t>(after - before));
 }
 
-// The bank FPSCR.FR selects, and the other one (XF: the matrix). A lifted function keeps the
-// selected bank's registers in an array of its own, `fr`, which the compiler splits into
-// registers as long as nothing takes its address: the helpers that take a bank are always inlined.
-inline uint32_t* fp_bank(Context& c) { return c.fr[c.fpscr >> 21 & 1u]; }
-inline uint32_t* fp_other_bank(Context& c) { return c.fr[1u ^ (c.fpscr >> 21 & 1u)]; }
-#ifdef _MSC_VER
-#define QILIN_INLINE __forceinline
-#else
-#define QILIN_INLINE [[gnu::always_inline]] inline
-#endif
-
 // Double registers: DRn is FRn (the high half) and FRn+1.
-QILIN_INLINE uint64_t get64(const uint32_t* bank, unsigned n) { return uint64_t(bank[n]) << 32 | bank[n + 1]; }
-QILIN_INLINE void set64(uint32_t* bank, unsigned n, uint64_t v) {
+inline uint64_t get64(const uint32_t* bank, unsigned n) { return uint64_t(bank[n]) << 32 | bank[n + 1]; }
+inline void set64(uint32_t* bank, unsigned n, uint64_t v) {
     bank[n] = static_cast<uint32_t>(v >> 32);
     bank[n + 1] = static_cast<uint32_t>(v);
 }
@@ -489,7 +471,7 @@ inline constexpr unsigned kPairLow = 1;
 #else
 inline constexpr unsigned kPairLow = 0;
 #endif
-QILIN_INLINE void ld_pair(uint32_t a, uint32_t* bank, unsigned n) {
+inline void ld_pair(uint32_t a, uint32_t* bank, unsigned n) {
 #ifdef QILIN_CHECKED_MEMORY
     if (hardware(a, 8)) {
         hw_room(2, a);  // both halves, or neither: the original makes them as one access
@@ -508,7 +490,7 @@ QILIN_INLINE void ld_pair(uint32_t a, uint32_t* bank, unsigned n) {
     std::memcpy(&bank[n + kPairLow], g_mem + view(a), 4);
     std::memcpy(&bank[n + 1 - kPairLow], g_mem + view(a) + 4, 4);
 }
-QILIN_INLINE void st_pair(uint32_t a, const uint32_t* bank, unsigned n) {
+inline void st_pair(uint32_t a, const uint32_t* bank, unsigned n) {
 #ifdef QILIN_CHECKED_MEMORY
     if (hardware(a, 8)) {
         hw_room(2, a);
@@ -546,11 +528,11 @@ inline uint32_t fipr4(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32
     const auto d = [](uint32_t x) { return static_cast<double>(f32(in(x))); };
     return out(static_cast<float>(d(a0) * d(b0) + d(a1) * d(b1) + d(a2) * d(b2) + d(a3) * d(b3)));
 }
-QILIN_INLINE uint32_t fipr(const uint32_t* bank, unsigned m, unsigned n) {
+inline uint32_t fipr(const uint32_t* bank, unsigned m, unsigned n) {
     return fipr4(bank[m], bank[m + 1], bank[m + 2], bank[m + 3], bank[n], bank[n + 1], bank[n + 2], bank[n + 3]);
 }
 // Each element as fipr computes it: row i of the matrix is its words i, 4 + i, 8 + i and 12 + i.
-QILIN_INLINE void ftrv_scalar(const uint32_t* matrix, uint32_t* bank, unsigned n) {
+inline void ftrv_scalar(const uint32_t* matrix, uint32_t* bank, unsigned n) {
     uint32_t r[4];
     for (unsigned i = 0; i < 4; ++i)
         r[i] = fipr4(matrix[i], matrix[4 + i], matrix[8 + i], matrix[12 + i], bank[n], bank[n + 1], bank[n + 2], bank[n + 3]);
@@ -569,7 +551,7 @@ inline __m128i flush4(__m128i b) {
     const __m128i zero_exponent = _mm_cmpeq_epi32(_mm_and_si128(b, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128());
     return _mm_andnot_si128(_mm_and_si128(zero_exponent, _mm_set1_epi32(0x7FFFFFFF)), b);
 }
-QILIN_INLINE void ftrv(const uint32_t* matrix, uint32_t* bank, unsigned n) {
+inline void ftrv(const uint32_t* matrix, uint32_t* bank, unsigned n) {
     const auto column = [&](unsigned k, __m128d& lo, __m128d& hi) {
         const __m128 col = _mm_castsi128_ps(flush4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(matrix + 4 * k))));
         const __m128d v = _mm_set1_pd(static_cast<double>(f32(in(bank[n + k]))));
@@ -595,7 +577,7 @@ inline uint32x4_t flush4(uint32x4_t b) {
     const uint32x4_t zero_exponent = vceqq_u32(vandq_u32(b, vdupq_n_u32(0x7F800000u)), vdupq_n_u32(0));
     return vbicq_u32(b, vandq_u32(zero_exponent, vdupq_n_u32(0x7FFFFFFFu)));
 }
-QILIN_INLINE void ftrv(const uint32_t* matrix, uint32_t* bank, unsigned n) {
+inline void ftrv(const uint32_t* matrix, uint32_t* bank, unsigned n) {
     const auto column = [&](unsigned k, float64x2_t& lo, float64x2_t& hi) {
         const float32x4_t col = vreinterpretq_f32_u32(flush4(vld1q_u32(matrix + 4 * k)));
         const float64x2_t v = vdupq_n_f64(static_cast<double>(f32(in(bank[n + k]))));
@@ -615,7 +597,7 @@ QILIN_INLINE void ftrv(const uint32_t* matrix, uint32_t* bank, unsigned n) {
     vst1q_u32(bank + n, vbslq_u32(number, flush4(vreinterpretq_u32_f32(r)), vdupq_n_u32(kDefaultNan)));
 }
 #else
-QILIN_INLINE void ftrv(const uint32_t* matrix, uint32_t* bank, unsigned n) { ftrv_scalar(matrix, bank, n); }
+inline void ftrv(const uint32_t* matrix, uint32_t* bank, unsigned n) { ftrv_scalar(matrix, bank, n); }
 #endif
 inline uint32_t fsrra(uint32_t n) { return out(1.0f / std::sqrt(f32(in(n)))); }
 // sin(2 pi x) for x = angle / 65536, from polynomials in basic IEEE double
@@ -647,7 +629,7 @@ inline double turn_sin(uint32_t angle) {
     if (v == 0.0) return 0.0;  // a whole or half turn: +0, never -0
     return quadrant >= 2 ? -v : v;
 }
-QILIN_INLINE void fsca(uint32_t fpul, uint32_t* bank, unsigned n) {
+inline void fsca(uint32_t fpul, uint32_t* bank, unsigned n) {
     bank[n] = out(static_cast<float>(turn_sin(fpul)));
     bank[n + 1] = out(static_cast<float>(turn_sin(fpul + 0x4000)));  // cos x = sin(x + quarter turn)
 }

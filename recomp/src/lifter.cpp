@@ -82,7 +82,7 @@ public:
             if (expected && !std::ranges::binary_search(f_.insns, expected)) {
                 // Straight on leaves the function: only into the next one.
                 if (expected != f_.falls_into) throw Fail{pc, "internal: execution runs off the function"};
-                body += std::format("    {}{}{}(c);\n    return;\n", mode_check_out(pc, expected), leave_out(pc), fn_name(expected));
+                body += std::format("    {}{}{}(c);\n    return;\n", mode_check_out(pc, expected), sync_out(), fn_name(expected));
                 expected = 0;
             }
         }
@@ -91,7 +91,6 @@ public:
         for (unsigned r = 0; r < 16; ++r)
             if (used_ >> r & 1) code += std::format("    QILIN_REG r{} = c.r[{}];\n", r, r);
         code += "    QILIN_REG t = c.t;\n";
-        if (fp_used_) code += "    [[maybe_unused]] uint32_t fr[16];\n    QILIN_FIN\n";  // the selected bank's registers, bits
         code += "    QILIN_MEM;\n";  // RAM's base, in a register (guest.hpp)
         if (sites_.empty()) return code + body + "}\n";
 
@@ -101,7 +100,7 @@ public:
         code += "    for (uint32_t resume = rt::take_resume();;) {\n        try {\n";
         code += "            switch (resume) {\n";
         for (const uint32_t r : sites_)
-            code += std::format("            case {}: {}{}goto {};\n", hex(r), sync_in(), fp_in(), label(r));
+            code += std::format("            case {}: {}goto {};\n", hex(r), sync_in(), label(r));
         code += "            default: break;\n            }\n";
         code += body + "            return;\n";
         code += "        } catch (const rt::Unwind& u) {\n";
@@ -173,147 +172,7 @@ private:
         for (const uint32_t a : idle_)
             if (std::ranges::binary_search(f_.insns, a) && !loops_.contains(a))
                 throw Fail{a, "a wait loop's head (KnownBuild::idle) that isn't a loop's head"};
-        flow_fp();
     }
-
-    // ---- the selected bank's floating-point registers, in a local array (`fr`) ----
-    // The host compiler splits it into sixteen locals and keeps them in registers, where the
-    // context's own array would be stored and loaded again around every store to guest memory
-    // (it can't know that they don't overlap). The other bank stays in the context.
-    // As with r0-r15, the context is right wherever control leaves: before a call or a return the
-    // registers that may have changed since they were last stored are stored, and after a call every
-    // register the function names is loaded again. A swap of the banks (frchg, a load of FPSCR)
-    // does both. An interrupt (poll) leaves the context, and so the locals, as they were.
-    struct FpRegs {
-        uint16_t reads = 0, writes = 0;
-    };
-    static bool swaps_banks(Op op) { return op == Op::frchg || op == Op::lds_fpscr || op == Op::lds_l_fpscr; }
-
-    // The registers of the selected bank an instruction names, in whichever mode it may run
-    // (too many costs a load or a store; too few would lose a value).
-    FpRegs fp_regs(const Insn& in, uint32_t pc) const {
-        const auto known = modes_.find(pc);
-        const bool any = dynamic_ || known == modes_.end();
-        const bool twice = any || (known->second & kFpPr), once = any || !(known->second & kFpPr);
-        const bool pair = any || (known->second & kFpSz), word = any || !(known->second & kFpSz);
-        const auto one = [](unsigned r) { return 1u << r; };
-        const auto both = [](unsigned r) { return 3u << (r & ~1u); };
-        const auto four = [](unsigned r) { return 15u << r; };
-        const auto value = [&](unsigned r) { return (once ? one(r) : 0u) | (twice ? both(r) : 0u); };
-        // A 64-bit fmov names DRn, or for an odd field XDn, which is in the other bank.
-        const auto moved = [&](unsigned r) { return (word ? one(r) : 0u) | (pair && !(r & 1) ? both(r) : 0u); };
-        const unsigned n = in.n(), m = in.m();
-        unsigned r = 0, w = 0;
-        switch (in.op) {
-        case Op::fadd: case Op::fsub: case Op::fmul: case Op::fdiv: r = value(n) | value(m), w = value(n); break;
-        case Op::fcmp_eq: case Op::fcmp_gt: r = value(n) | value(m); break;
-        case Op::fsqrt: case Op::fneg: case Op::fabs: r = w = value(n); break;
-        case Op::float_: w = value(n); break;
-        case Op::ftrc: r = value(n); break;
-        case Op::fcnvsd: case Op::fsca: w = both(n); break;
-        case Op::fcnvds: r = both(n); break;
-        case Op::fsts: case Op::fldi0: case Op::fldi1: w = one(n); break;
-        case Op::flds: r = one(n); break;
-        case Op::fmac: r = one(0) | one(n) | one(m), w = one(n); break;
-        case Op::fsrra: r = w = one(n); break;
-        case Op::fipr: r = four((n & 3) * 4) | four(n & 12), w = one((n & 12) + 3); break;
-        case Op::ftrv: r = w = four(n & 12); break;
-        case Op::fmov: r = moved(m), w = moved(n); break;
-        case Op::fmov_load: case Op::fmov_load_r0: case Op::fmov_load_inc: w = moved(n); break;
-        case Op::fmov_store: case Op::fmov_store_r0: case Op::fmov_store_dec: r = moved(m); break;
-        default: break;
-        }
-        return {static_cast<uint16_t>(r), static_cast<uint16_t>(w)};
-    }
-
-    // The registers that may differ from the context's after `pc` runs, given those before it.
-    uint16_t fp_after(uint32_t pc, uint16_t dirty) const {
-        const Insn in = cfg_.insn(pc);
-        return swaps_banks(in.op) ? uint16_t{0} : static_cast<uint16_t>(dirty | fp_regs(in, pc).writes);
-    }
-
-    // fp_used_, and fp_dirty_: before each instruction, the registers that may differ from the
-    // context's, over every way to it.
-    void flow_fp() {
-        for (const uint32_t pc : f_.insns) {
-            const FpRegs regs = fp_regs(cfg_.insn(pc), pc);
-            fp_used_ |= regs.reads | regs.writes;  // one written is loaded too: it may be stored before it is written
-        }
-        if (!fp_used_) return;
-        std::vector<uint32_t> work;
-        const auto reach = [&](uint32_t pc, uint16_t dirty) {
-            if (!std::ranges::binary_search(f_.insns, pc)) return;  // out of the function
-            const auto [it, first] = fp_dirty_.try_emplace(pc, dirty);
-            if (!first && !(dirty & ~it->second)) return;
-            it->second |= dirty;
-            work.push_back(pc);
-        };
-        reach(f_.start, 0);
-        while (!work.empty()) {
-            const uint32_t pc = work.back();
-            work.pop_back();
-            const Insn in = cfg_.insn(pc);
-            uint16_t dirty = fp_dirty_[pc];
-            if (!(sh4::spec(in.op).flags & sh4::kBranch)) {
-                reach(pc + 2, fp_after(pc, dirty));
-                continue;
-            }
-            uint32_t next = pc + 2;
-            if (sh4::spec(in.op).flags & sh4::kDelayed) {
-                uint16_t& slot = fp_dirty_[next];
-                if (slot_target(next)) reach(next, dirty);
-                slot |= dirty;
-                dirty = fp_after(next, dirty);
-                next += 2;
-            }
-            const bool tail = f_.tails.contains(pc);
-            switch (in.op) {
-            case Op::bt: case Op::bf: case Op::bt_s: case Op::bf_s:
-                if (!tail) reach(in.branch_target(pc), dirty);
-                reach(next, dirty);
-                break;
-            case Op::bra:
-                if (!tail) reach(in.branch_target(pc), dirty);
-                break;
-            case Op::bsr: case Op::jsr: case Op::bsrf: reach(next, 0); break;
-            case Op::jmp: case Op::braf:
-                if (tail) {
-                    if (const auto resume = f_.jump_returns.find(pc); resume != f_.jump_returns.end()) reach(resume->second, 0);
-                } else if (const auto j = f_.jumps.find(pc); j != f_.jumps.end()) {
-                    reach(j->second, dirty);
-                } else if (const JumpTable* table = table_at(pc)) {
-                    for (const uint32_t t : table->targets) reach(t, dirty);
-                }
-                break;
-            default: break;  // rts, rte: out
-            }
-        }
-    }
-
-    // Those of `regs` stored to the context, and every one the function names loaded from it.
-    static std::string fp_store(uint16_t regs) {
-        if (!regs) return {};
-        std::string s = "{ uint32_t* const b = rt::fp_bank(c);";
-        for (unsigned n = 0; n < 16; ++n)
-            if (regs >> n & 1) s += std::format(" b[{0}] = fr[{0}];", n);
-        return s + " } ";
-    }
-    std::string fp_in() const { return fp_used_ ? "QILIN_FIN " : ""; }
-    uint16_t fp_dirty(uint32_t pc) const {
-        const auto it = fp_dirty_.find(pc);
-        return it == fp_dirty_.end() ? fp_used_ : it->second;  // no way there was found: all of them, to be safe
-    }
-    // Before control leaves at `pc` (a branch after its delay slot, or the function's last
-    // instruction): the context gets the registers.
-    std::string leave_out(uint32_t pc) const {
-        const Insn in = cfg_.insn(pc);
-        uint16_t dirty = fp_dirty(pc);
-        if (!(sh4::spec(in.op).flags & sh4::kBranch)) dirty = fp_after(pc, dirty);
-        else if (sh4::spec(in.op).flags & sh4::kDelayed) dirty = fp_after(pc + 2, dirty);
-        return fp_store(dirty) + sync_out();
-    }
-    // After a call: the registers again.
-    std::string back_in() const { return sync_in() + fp_in(); }
 
     // At a loop's head: where the runtime delivers interrupts (guest.hpp), with the stack pointer
     // the handlers' frames go below. At a wait loop's head (KnownBuild::idle) it waits for one.
@@ -344,11 +203,11 @@ private:
     bool pair_mode(uint32_t pc) const { return mode(pc) & kFpSz; }
     unsigned fbank(uint32_t pc) const { return (mode(pc) & kFpFr) ? 1 : 0; }
     std::string bank(uint32_t pc) const {
-        (void)fbank(pc);  // the mode must be known, or read at run time
-        return "fr";
+        if (variable_fp_bank_) return "c.fr[c.fpscr >> 21 & 1u]";
+        return std::format("c.fr[{}]", fbank(pc));
     }
     std::string other_bank(uint32_t pc) const {
-        if (variable_fp_bank_) return "rt::fp_other_bank(c)";
+        if (variable_fp_bank_) return "c.fr[1u ^ (c.fpscr >> 21 & 1u)]";
         return std::format("c.fr[{}]", 1 - fbank(pc));
     }
     std::string fr(uint32_t pc, unsigned n) const { return std::format("{}[{}]", bank(pc), n); }
@@ -691,7 +550,7 @@ private:
         case Op::ftrv: return std::format("rt::ftrv({}, {}, {});", other_bank(pc), bank(pc), in.n() & 12);
         case Op::fsca: return std::format("rt::fsca(c.fpul, {}, {});", bank(pc), in.n());
         case Op::fschg: return "c.fpscr ^= rt::kFpscrSz;";
-        case Op::frchg: return std::format("{}c.fpscr ^= rt::kFpscrFr;{}", fp_store(fp_dirty(pc)), fp_used_ ? " QILIN_FIN" : "");
+        case Op::frchg: return "c.fpscr ^= rt::kFpscrFr;";
         // fmov: 32 bits with SZ clear; with SZ set a register pair, DRn for an even field and XDn for an odd one.
         case Op::fmov:
             if (!pair_mode(pc)) return std::format("{} = {};", fr(pc, in.n()), fr(pc, in.m()));
@@ -710,13 +569,12 @@ private:
         case Op::sts_fpul: return std::format("{} = c.fpul;", rn);
         case Op::lds_fpul: return std::format("c.fpul = {};", rn);
         case Op::sts_fpscr: return std::format("{} = c.fpscr;", rn);
-        case Op::lds_fpscr: return std::format("{}rt::lds_fpscr(c.fpscr, {}, {});{}", fp_store(fp_dirty(pc)), rn, hex(pc), fp_used_ ? " QILIN_FIN" : "");
+        case Op::lds_fpscr: return std::format("rt::lds_fpscr(c.fpscr, {}, {});", rn, hex(pc));
         case Op::sts_l_fpul: return push_sys("c.fpul");
         case Op::lds_l_fpul: return pop_sys("c.fpul");
         case Op::sts_l_fpscr: return push_sys("c.fpscr");
         case Op::lds_l_fpscr:
-            return at + std::format("{{ const uint32_t v = rt::ld32(mem, {}); {} += 4; {}rt::lds_fpscr(c.fpscr, v, {}); {}}}", rn, rn,
-                                    fp_store(fp_dirty(pc)), hex(pc), fp_in());
+            return at + std::format("{{ const uint32_t v = rt::ld32(mem, {}); {} += 4; rt::lds_fpscr(c.fpscr, v, {}); }}", rn, rn, hex(pc));
         // ---- cache ----
         case Op::pref: return std::format("rt::pref({}, {});", rn, hex(pc));
         case Op::ocbi: case Op::ocbp: case Op::ocbwb: return ";";  // cache block control: nothing to do without a cache
@@ -741,7 +599,7 @@ private:
         const auto tail = f_.tails.find(pc);
         // Leave for another function and return what it returns.
         const auto leave = [&](uint32_t target) {
-            return std::format("{}{}{}(c); return;", mode_check_out(pc, target), leave_out(pc), callee(pc, target));
+            return std::format("{}{}{}(c); return;", mode_check_out(pc, target), sync_out(), callee(pc, target));
         };
         switch (in.op) {
         case Op::bt: case Op::bf: case Op::bt_s: case Op::bf_s: {
@@ -774,27 +632,27 @@ private:
                                 direct != f_.calls.end() && !guarded ? mode_check_out(pc, direct->second) : std::string{});
             if (direct != f_.calls.end() && setjmp_ && direct->second == setjmp_)
                 body += std::format("site_{:08x}.arm(r15); ", pc + 4);  // the stack pointer setjmp saves
-            body += leave_out(pc);
+            body += sync_out();
             if (guarded)
                 body += std::format("if (qilin::guest_code_address(target) == {}) {{ {}{}(c); }} else rt::call{}(c, target, {}); ",
                                     hex(direct->second), mode_check_out(pc, direct->second), callee(pc, direct->second),
                                     dynamic_ ? "_any_mode" : "", hex(pc));
             else if (direct != f_.calls.end()) body += std::format("{}(c); ", callee(pc, direct->second));
             else body += std::format("rt::call{}(c, target, {}); ", dynamic_ ? "_any_mode" : "", hex(pc));
-            body += std::format("rt::returned_to(c, {}, {}); {}}}\n", ret, hex(pc), back_in());
+            body += std::format("rt::returned_to(c, {}, {}); {}}}\n", ret, hex(pc), sync_in());
             return next;
         }
         case Op::jmp: case Op::braf: {
             if (tail != f_.tails.end()) {
                 if (const auto resume = f_.jump_returns.find(pc); resume != f_.jump_returns.end()) {
                     body += std::format("    {}{}{}{}(c); rt::returned_to(c, {}, {}); {}goto {};\n", slot,
-                                        mode_check_out(pc, tail->second), leave_out(pc), callee(pc, tail->second),
-                                        hex(resume->second), hex(pc), back_in(), label(resume->second));
+                                        mode_check_out(pc, tail->second), sync_out(), callee(pc, tail->second),
+                                        hex(resume->second), hex(pc), sync_in(), label(resume->second));
                 } else if (in.op == Op::jmp && writable_target(tail->second)) {
                     // As a call's: a target code may have written over leaves where the register says.
                     body += std::format("    {{ const uint32_t target = {}; {}if (qilin::guest_code_address(target) == {}) {{ {} }} "
                                         "{}rt::call{}(c, target, {}); return; }}\n",
-                                        rn, slot, hex(tail->second), leave(tail->second), leave_out(pc), dynamic_ ? "_any_mode" : "", hex(pc));
+                                        rn, slot, hex(tail->second), leave(tail->second), sync_out(), dynamic_ ? "_any_mode" : "", hex(pc));
                 } else {
                     body += std::format("    {}{}\n", slot, leave(tail->second));
                 }
@@ -813,7 +671,7 @@ private:
                 body += std::format("default: rt::bad_jump({}, target); }} }}\n", hex(pc));
             } else {
                 // Through a register nothing is known about: another function, by the table.
-                body += std::format("{}rt::call{}(c, target, {}); return; }}\n", leave_out(pc), dynamic_ ? "_any_mode" : "",
+                body += std::format("{}rt::call{}(c, target, {}); return; }}\n", sync_out(), dynamic_ ? "_any_mode" : "",
                                     hex(pc));
             }
             return 0;
@@ -821,11 +679,11 @@ private:
         case Op::rte:
             // SR comes back from SSR before the slot runs (banks included); PC from SPC.
             body += std::format("    {{ const uint32_t ret = c.spc; {}rt::set_sr(c, c.ssr, {}); {}{}{}rt::exception_return(c, {}, ret); return; }}\n",
-                                sync_out(), hex(pc), sync_in(), slot, leave_out(pc), hex(pc));
+                                sync_out(), hex(pc), sync_in(), slot, sync_out(), hex(pc));
             return 0;
         case Op::rts:
             // The return address is PR's before the slot runs.
-            body += std::format("    {{ const uint32_t ret = c.pr; {}{}c.ret = ret; return; }}\n", slot, leave_out(pc));
+            body += std::format("    {{ const uint32_t ret = c.pr; {}{}c.ret = ret; return; }}\n", slot, sync_out());
             return 0;
         default: break;
         }
@@ -845,15 +703,6 @@ public:
         }
         return o + " c.t = t;\n" + i + " t = c.t;\n";
     }
-    // QILIN_FIN: every floating-point register the function names, from the selected bank.
-    std::string fp_macro() const {
-        if (!fp_used_) return {};
-        std::string s = "#define QILIN_FIN { const uint32_t* const b = rt::fp_bank(c);";
-        for (unsigned n = 0; n < 16; ++n)
-            if (fp_used_ >> n & 1) s += std::format(" fr[{0}] = b[{0}];", n);
-        return s + " }\n";
-    }
-    bool uses_fp() const { return fp_used_ != 0; }
     bool synced() const { return sync_; }
     bool dynamic() const { return dynamic_; }
     const std::vector<std::pair<uint32_t, uint32_t>>& folded() const { return folded_; }
@@ -865,8 +714,6 @@ private:
     std::set<uint32_t> targets_;
     std::map<uint32_t, uint8_t> modes_;
     uint16_t used_ = 0, written_ = 0;
-    uint16_t fp_used_ = 0;                   // the selected bank's registers the function names
-    std::map<uint32_t, uint16_t> fp_dirty_;  // flow_fp
     mutable bool sync_ = false;
     bool dynamic_ = false;                 // the floating-point mode is read at run time
     bool variable_fp_bank_;
@@ -915,14 +762,13 @@ LiftResult Lifter::lift(const Function& f) const {
     try {
         Emit emit(cfg_, f, mova_words_, setjmp_, idle_, frame_steps_, variable_fp_bank_);
         const std::string code = emit.run();
-        result.code = emit.sync_macros() + emit.fp_macro() + code;
+        result.code = emit.sync_macros() + code;
         result.dynamic = emit.dynamic();
         result.any_mode = any_mode(f);
         result.folded = emit.folded();
         result.jump_sites = emit.sites();
         result.keeps_mode = f.fp_exit_known == kFpAll && f.fp_exit == cfg_.entry_mode();
         if (emit.synced()) result.code += "#undef QILIN_OUT\n#undef QILIN_IN\n";
-        if (emit.uses_fp()) result.code += "#undef QILIN_FIN\n";
         result.ok = true;
     } catch (const Fail& fail) {
         result.fail_at = fail.at;
