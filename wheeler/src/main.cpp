@@ -31,6 +31,7 @@
 #include "memory.hpp"
 #include "onchip.hpp"
 #include "interrupts.hpp"
+#include "angles.hpp"
 #include "clock.hpp"
 #include "console.hpp"
 #include "program.hpp"
@@ -315,6 +316,7 @@ int run(int argc, char** argv) {
     shinobi::install_bios(*disc.drive);
     if (places) wheeler::install_console_settings(*places);
     if (places) wheeler::install_points(*places);
+    if (places) wheeler::install_angles(*places);
     wheeler::use_game_places(places, build ? build->interrupt_entry : 0u);
     if (places) wheeler::install_graphics_settings(*places);
     dreamcast::video::start();
