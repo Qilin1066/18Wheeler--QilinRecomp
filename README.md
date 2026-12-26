@@ -99,6 +99,7 @@ The headless runtime also accepts these options directly.
 | `QILIN_DUMP` | `memory,600,1440` | Write a main RAM dump at each listed picture. |
 | `QILIN_SHOT_SCREEN` | `1` | With `QILIN_SHOT`, headless: also write each shot as the screen shows it (`screen_<n>.ppm`). |
 | `QILIN_RESIZE` | `1920x1080@600,720x1280@900` | Headless: resize the screen at those pictures. |
+| `QILIN_LOSE_DEVICE` | `900` | Pretend that the graphics driver stopped at that picture: the game must go on. |
 | `QILIN_WAV` | `mix.wav` | Record the stereo mix as 44.1 kHz, 16-bit PCM. |
 | `QILIN_SCREEN` | `640x480` | The headless screen's size, 64 to 8192 each way (1280x960 if not set). Ignored with a window. |
 | `QILIN_SCALE` | `1` | Host pixels per Dreamcast pixel, 1 to 8, over the settings file's `internal_scale`. |
