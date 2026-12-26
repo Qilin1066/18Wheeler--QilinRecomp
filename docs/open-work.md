@@ -1,5 +1,9 @@
 # Open work
 
+## Comparing two builds
+
+`QILIN_EXACT=1` makes a run repeatable, for comparing two builds (`dreamcast/src/clock.hpp`): guest time is counted from the lifted code's polls (25 ns each, or as many as given, 2 to 100000), not taken from the computer's clock; the blanks, the timers, the sound CPU, the mixer and the CD's music follow it on fixed guest times, the console's clock and a new memory card start at 2000-11-30 12:00, and there is no sound device. Two runs with the same `QILIN_PRESS` and the same save folder are then equal: every 60th picture's main, video and sound RAM, sound registers and all sound heard so far are in the log as hashes ("exact: picture ..."), and `QILIN_SHOT`'s pictures are the same files. A change that should alter nothing is proven by equal lines from the build before and after it; the first line that differs says where to `QILIN_DUMP`. It is slower or faster than the console as the computer allows, so not for playing or timing. The way to the road: `QILIN_PRESS=start@120-900/40,a@160-900/40,rt@920+2080`, driving from about picture 1020.
+
 ## Later
 
 Wanted, and what each takes. The shared parts (`host/`, `dreamcast/`) are done once, in Toy Commander, for the three Dreamcast ports:
