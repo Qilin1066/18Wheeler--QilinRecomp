@@ -43,6 +43,7 @@
 #include "video.hpp"
 #include "command_line.hpp"
 #include "path.hpp"
+#include "points.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "sha256.hpp"
@@ -313,6 +314,7 @@ int run(int argc, char** argv) {
     }
     shinobi::install_bios(*disc.drive);
     if (places) wheeler::install_console_settings(*places);
+    if (places) wheeler::install_points(*places);
     wheeler::use_game_places(places, build ? build->interrupt_entry : 0u);
     if (places) wheeler::install_graphics_settings(*places);
     dreamcast::video::start();

@@ -37,6 +37,8 @@ struct GamePlaces {
     std::span<const DrawLimit> draw_limits;
     uint32_t view_depth_table = 0;
     unsigned view_depth_count = 0;
+    // The routine that places the points of the scene's strips (wheeler/src/points.cpp; wrapped).
+    uint32_t place_points = 0;
     // The console the boot ROM says it is (shinobi::set_bios_region): its area ('0' Japan, '1'
     // the Americas, '2' Europe) and broadcast ('0' NTSC, '1' PAL), as the disc's region is.
     char console_area = '1', console_broadcast = '0';

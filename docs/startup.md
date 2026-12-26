@@ -38,6 +38,12 @@ For each picture, in the menus and the race alike, the game's main thread waits 
 
 The loop's head is in the known-build table (`KnownBuild::idle`, `wheeler/recomp/known_builds.cpp`), as Metropolis Street Racer's is: `qilin lift` writes `QILIN_IDLE` there, and the thread sleeps until an interrupt is due (the shared runtime's `idle_wait`). The same run then used 12.3 s of the game thread's CPU instead of 83.8 (two runs each; the process 100.6 s instead of 172.5), with the same pictures at 480, 1020, 1440 and 2400 as before (the one at 720 differs between runs of either build). No run reached the limit before or after (two smoke runs counted every call: none returned `0xEEEE`). An interrupt the game has masked keeps the loop going round as before, since the wait ends at once while one is pending.
 
+## The scene's points
+
+`0x8C137670` places the points of the scene's strips: a tenth to a seventh of the game's thread while driving. It is native (`wheeler/src/points.cpp`, SSE2 and NEON), as a wrapper of its lifted body (`KnownBuild::wrapped`), which runs where the native one doesn't apply. The file says what the routine reads and does.
+
+It must give what the lifted code gives, bit for bit, and let interrupts in as often. `wheeler_points_test` compares the vectors with the same file without them, on random strips; a comparison with the lifted code itself needs a disc: compile `wheeler/tests/points_test.cpp` with `QILIN_POINTS_LIFTED` and the lifted function as `lifted_points`. Over a whole drive, `QILIN_EXACT` (`docs/open-work.md`).
+
 ## Widescreen
 
 The game has no screen mode of its own. Every frame, from the logos on, it sets its race camera (`0x8C052AA0`, or `0x8C052B20` with a centre offset). That camera passes the angle at `0x8C1CE914` and the aspect at `0x8C1CE918` (width over height, 4/3 on the disc) to the perspective setup at `0x8C157AE0`. The setup takes the angle, aspect, near and far planes. It loads the projection into the SH-4's matrix unit with the horizontal scale divided by the aspect. It also sets the culling planes at `0x8C39F038`: +0 and +8 hold the cosine and sine of the horizontal half angle, the arctangent of the vertical half angle's tangent times the aspect. +0x24 and +0x28 hold the vertical half angle's cosine and sine. The menus' own cameras (`0x8C0719A6`, `0x8C0A2734`, `0x8C10A446`) pass a constant 4/3.

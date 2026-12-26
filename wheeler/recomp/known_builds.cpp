@@ -54,11 +54,14 @@ constexpr uint32_t kRetailIdle[] = {0x8C174CDAu};
 // Shinobi's settings queries, the language (0x8C15C0E0) and the sound mode (0x8C15C000, set
 // 0x8C15BFA0): answered from wheeler.ini (wheeler/src/game.cpp, install_console_settings).
 constexpr uint32_t kRetailReplaced[] = {0x8C15BFA0u, 0x8C15C000u, 0x8C15C0E0u};
+// The routine that places the points of the scene's strips: native, with its lifted body for what
+// that doesn't do (wheeler/src/points.cpp).
+constexpr uint32_t kRetailWrapped[] = {0x8C137670u};
 // Start-up (0x8C010000) copies 0x8C010100-0x8C012160 to 0x8C004000 and runs it there.
 constexpr std::array<KnownBuild, 1> kKnownBuilds{{
     {.sha256 = "0cc3b6eae916cf98482f6effc7bf2964dfcd44ae9c2dc91c16e059185324f806",
      .file = "1ST_READ.BIN", .product_number = "MK-5106450", .version = "V1.700",
-     .title = "18 Wheeler: American Pro Trucker (Europe)", .setjmp = 0x8C195144u, .replaced = kRetailReplaced, .idle = kRetailIdle, .extra_entries = kRetailEntries,
+     .title = "18 Wheeler: American Pro Trucker (Europe)", .setjmp = 0x8C195144u, .replaced = kRetailReplaced, .idle = kRetailIdle, .wrapped = kRetailWrapped, .extra_entries = kRetailEntries,
      .variable_fp_bank = true,
      .interrupt_entry = 0x8C0040D4u, .dynamic_fp_entries = kRetailDynamicFp,
      .function_ranges = kRetailRanges, .callback_tables = kRetailCallbacks,
@@ -84,7 +87,7 @@ constexpr wheeler::GamePlaces kGamePlaces[] = {
      .aspect = 0x8C1CE918u, .saved_aspect = 0x8C4AB080u, .in_views = 0x8C1EA69Cu, .views = 0x8C54ECC4u, .view_size = 0x78u,
      .planes = 0x8C39F038u, .race_far = 0x8C052B08u, .offset_race_far = 0x8C052B98u, .original_race_far = 3000.0f,
      .model_depth = 0x8C1CE924u, .saved_model_depth = 0x8C4AB078u, .draw_limits = kRetailDrawLimits,
-     .view_depth_table = 0x8C1E9014u, .view_depth_count = 10,
+     .view_depth_table = 0x8C1E9014u, .view_depth_count = 10, .place_points = 0x8C137670u,
      .console_area = '2', .console_broadcast = '1'},
 };
 
