@@ -122,7 +122,7 @@ Development switches, read at start-up. Those marked *set* are on when the varia
 | `QILIN_RENDER_STATS` | Log every 600 renders where a render's time goes: building the scene, waiting for the previous render's GPU work, recording, the GPU's own time (timestamps), and the longest gap between renders. |
 | `QILIN_PROGRESS` | Every five seconds of guest time, write how many pictures the game has shown to stderr (and, in a `-DQILIN_BRINGUP` build, the instruction it is at), so a run that shows nothing still says whether the game is running. |
 | `QILIN_CLOCK=2000-11-30T12:00:00` | Start the console's clock at that local date and time and run it with guest time instead of the computer's clock, so a scripted run sees the same date and time every time. |
-| `QILIN_PRIORITY=normal` | Windows: keep the process at normal priority instead of above normal. |
+| `QILIN_PRIORITY=normal` | Leave the priorities to the system. The game otherwise runs ahead of other programs (on Windows the whole process, elsewhere the threads a picture waits for). |
 | `QILIN_SORT_BY_TRIANGLE` (*set*) | Sort the translucent list by triangle instead of per pixel. |
 | `QILIN_NO_DYNAMIC_BLEND` | Do not use `VK_EXT_extended_dynamic_state3` blend state, for a driver that misbehaves with it. |
 | `QILIN_NO_PRESENT_WAIT` | Do not use `VK_KHR_present_wait`, for a driver that misbehaves with it. |
