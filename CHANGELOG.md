@@ -51,6 +51,7 @@
 - Android: the phone's screen is asked for the rate of the game's pictures. A 90 Hz screen can then show each for the same time, and one at 120 Hz needn't refresh twice for each.
 - What the game draws takes less of the processor: in a drive of a minute and a half the game's main thread needed about 6 % less. Good for a phone's battery, and for a computer that only just keeps up.
 - The routine that places the points of the road, the trucks and the scenery is written anew for current processors. The game's main work takes about a tenth less processor time while driving.
+- The processor rests while the game waits for the disc or for its sounds to be loaded, where one core was kept busy. From the start through the menus into a drive the game's main work takes about a third less processor time.
 
 ## [0.3.1] - 2026-12-25
 

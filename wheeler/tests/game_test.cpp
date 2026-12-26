@@ -240,7 +240,7 @@ void test_known_build() {
     CHECK(build->sound_driver_size != 0 && build->sound_driver_offset != 0);
     CHECK(build->variable_fp_bank);
     CHECK(build->interrupt_entry == 0x8C0040D4u);
-    CHECK(build->idle.size() == 1);
+    CHECK(build->idle.size() == 3);
     CHECK(build->startup_copy.end - build->startup_copy.destination == 0x2060u);
     CHECK(build->startup_copy.source == 0x8C010100u && build->startup_copy.destination == 0x8C004000u);
     // Shinobi's settings queries are the port's (test_console).

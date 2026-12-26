@@ -315,7 +315,7 @@ if(QILIN_HOST)
     # layers it calls and that call back into it (dreamcast_hw's calls into
     # game.cpp) link in any order. wheeler_game_archive is the same objects as an
     # archive, for the player kit's.
-    add_library(wheeler_game OBJECT wheeler/src/main.cpp wheeler/src/game.cpp wheeler/src/graphics_settings.cpp wheeler/src/points.cpp shinobi/src/sound_cpu.cpp
+    add_library(wheeler_game OBJECT wheeler/src/main.cpp wheeler/src/game.cpp wheeler/src/graphics_settings.cpp wheeler/src/points.cpp wheeler/src/angles.cpp shinobi/src/sound_cpu.cpp
         recomp/runtime/dispatch.cpp recomp/runtime/system.cpp recomp/runtime/bus.cpp)
     target_link_libraries(wheeler_game PUBLIC shinobi_hw dreamcast_hw qilin_disc qilin_runtime qilin_platform
                                           SDL3::SDL3-static Threads::Threads PRIVATE qilin_warnings)
@@ -435,13 +435,20 @@ add_test(NAME wheeler_game_test COMMAND wheeler_game_test)
 # The native routine for the scene's points (wheeler/src/points.cpp): its vectors against the same
 # file without them, on random strips.
 add_library(wheeler_points_scalar OBJECT wheeler/src/points.cpp)
-target_compile_definitions(wheeler_points_scalar PRIVATE QILIN_POINTS_SCALAR)
+target_compile_definitions(wheeler_points_scalar PRIVATE QILIN_VECTORS_SCALAR)
 target_include_directories(wheeler_points_scalar PRIVATE wheeler/recomp)
 target_link_libraries(wheeler_points_scalar PRIVATE qilin_runtime qilin_warnings)
 add_executable(wheeler_points_test wheeler/tests/points_test.cpp wheeler/src/points.cpp $<TARGET_OBJECTS:wheeler_points_scalar>)
 target_include_directories(wheeler_points_test PRIVATE wheeler/recomp)
 target_link_libraries(wheeler_points_test PRIVATE qilin_runtime qilin_warnings)
 add_test(NAME wheeler_points_test COMMAND wheeler_points_test)
+
+# The native arc tangent (wheeler/src/angles.cpp) against the runtime's own arithmetic, over all
+# numbers; synthetic, so CI runs it.
+add_executable(wheeler_angles_test wheeler/tests/angles_test.cpp wheeler/src/angles.cpp)
+target_include_directories(wheeler_angles_test PRIVATE wheeler/recomp)
+target_link_libraries(wheeler_angles_test PRIVATE qilin_runtime qilin_warnings)
+add_test(NAME wheeler_angles_test COMMAND wheeler_angles_test)
 
 # Lifted code, run, with no game files: small SH-4 and ARM programs written for the purpose
 # (recomp/tests/lift_programs.hpp) are lifted by this build's qilin at build time, compiled as

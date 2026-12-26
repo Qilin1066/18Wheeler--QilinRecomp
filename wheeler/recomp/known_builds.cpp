@@ -49,14 +49,16 @@ constexpr ArmDispatchTable kRetailSoundDispatch[] = {
 // Wait loops: 0x8C174CDA, in 0x8C174CA0, waits for the word at 0x8C3AB3D8 to change from the value
 // it read, calling entry 7 of the libraries' table at 0x8C3AB7E4 (0x8C17A100, an rts) each time
 // round, and gives up after 0x100000 rounds; only an interrupt's handler changes the word. The game
-// waits there for each picture, the menus and the race alike (docs/startup.md, "Waiting").
-constexpr uint32_t kRetailIdle[] = {0x8C174CDAu};
+// waits there for each picture, the menus and the race alike. 0x8C04FA28, in 0x8C04F9A0, waits for
+// a file to be read, entered only when it isn't yet; 0x8C069F72, in 0x8C069F60, for the sound data
+// just asked for (docs/startup.md, "Waiting").
+constexpr uint32_t kRetailIdle[] = {0x8C174CDAu, 0x8C04FA28u, 0x8C069F72u};
 // Shinobi's settings queries, the language (0x8C15C0E0) and the sound mode (0x8C15C000, set
 // 0x8C15BFA0): answered from wheeler.ini (wheeler/src/game.cpp, install_console_settings).
 constexpr uint32_t kRetailReplaced[] = {0x8C15BFA0u, 0x8C15C000u, 0x8C15C0E0u};
-// The routine that places the points of the scene's strips: native, with its lifted body for what
-// that doesn't do (wheeler/src/points.cpp).
-constexpr uint32_t kRetailWrapped[] = {0x8C137670u};
+// The routine that places the points of the scene's strips, and the library's arc tangent: native,
+// with their lifted bodies for what those don't do (wheeler/src/points.cpp, angles.cpp).
+constexpr uint32_t kRetailWrapped[] = {0x8C137670u, 0x8C1539E0u};
 // Start-up (0x8C010000) copies 0x8C010100-0x8C012160 to 0x8C004000 and runs it there.
 constexpr std::array<KnownBuild, 1> kKnownBuilds{{
     {.sha256 = "0cc3b6eae916cf98482f6effc7bf2964dfcd44ae9c2dc91c16e059185324f806",
@@ -87,7 +89,7 @@ constexpr wheeler::GamePlaces kGamePlaces[] = {
      .aspect = 0x8C1CE918u, .saved_aspect = 0x8C4AB080u, .in_views = 0x8C1EA69Cu, .views = 0x8C54ECC4u, .view_size = 0x78u,
      .planes = 0x8C39F038u, .race_far = 0x8C052B08u, .offset_race_far = 0x8C052B98u, .original_race_far = 3000.0f,
      .model_depth = 0x8C1CE924u, .saved_model_depth = 0x8C4AB078u, .draw_limits = kRetailDrawLimits,
-     .view_depth_table = 0x8C1E9014u, .view_depth_count = 10, .place_points = 0x8C137670u,
+     .view_depth_table = 0x8C1E9014u, .view_depth_count = 10, .place_points = 0x8C137670u, .arc_tangent = 0x8C1539E0u,
      .console_area = '2', .console_broadcast = '1'},
 };
 

@@ -38,11 +38,19 @@ For each picture, in the menus and the race alike, the game's main thread waits 
 
 The loop's head is in the known-build table (`KnownBuild::idle`, `wheeler/recomp/known_builds.cpp`), as Metropolis Street Racer's is: `qilin lift` writes `QILIN_IDLE` there, and the thread sleeps until an interrupt is due (the shared runtime's `idle_wait`). The same run then used 12.3 s of the game thread's CPU instead of 83.8 (two runs each; the process 100.6 s instead of 172.5), with the same pictures at 480, 1020, 1440 and 2400 as before (the one at 720 differs between runs of either build). No run reached the limit before or after (two smoke runs counted every call: none returned `0xEEEE`). An interrupt the game has masked keeps the loop going round as before, since the wait ends at once while one is pending.
 
+Two more waits are listed (26 December): `0x8C04FA28`, in `0x8C04F9A0`, for a file to be read, entered only when it isn't yet; and `0x8C069F72`, in `0x8C069F60`, for the sound data just asked for. In a run by the PC's clock (2,200 pictures: the opening, the menus, the start of a drive) the two took two fifths of the main thread's time. With both listed that run takes 37.8 G cycles of it instead of 59.7. In a run with counted time (`QILIN_EXACT`) all 49 states are the same before and after, so neither wait is entered when its answer is there already.
+
+**An event that never went away.** The end of a GD-ROM DMA (`0xA40`, bit 14 of `0x005F6900`) is a level: its handler runs until the bit is cleared. The game's handler does nothing but the boot ROM's call 5, so the ROM must clear it. Ours didn't, and the handler ran at every chance after the first read: 16.5 million times in 3,000 pictures of a counted run. Call 5 clears it now (`gd_dma_end`, `shinobi/src/bios.cpp`).
+
 ## The scene's points
 
 `0x8C137670` places the points of the scene's strips: a tenth to a seventh of the game's thread while driving. It is native (`wheeler/src/points.cpp`, SSE2 and NEON), as a wrapper of its lifted body (`KnownBuild::wrapped`), which runs where the native one doesn't apply. The file says what the routine reads and does.
 
 It must give what the lifted code gives, bit for bit, and let interrupts in as often. `wheeler_points_test` compares the vectors with the same file without them, on random strips; a comparison with the lifted code itself needs a disc: compile `wheeler/tests/points_test.cpp` with `QILIN_POINTS_LIFTED` and the lifted function as `lifted_points`. Over a whole drive, `QILIN_EXACT` (`docs/open-work.md`).
+
+The library's arc tangent (`0x8C1539E0`, a continued fraction thirteen divisions deep) is native too (`wheeler/src/angles.cpp`, `wheeler_angles_test`).
+
+The clipped strips' two shared routines, `0x8C137C70` (a point's place and light) and `0x8C137D30` (sending it), stay lifted: a native `0x8C137C70` took 40 ns a point where the lifted one takes 59, of a routine with 2 to 3 % of the thread.
 
 ## Widescreen
 
