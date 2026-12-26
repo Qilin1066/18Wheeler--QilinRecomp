@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- The launcher's download line and building time are wholly in German, French, Spanish and Italian: the time left and the seconds were in English.
+- "The image is damaged" is said only when the image is. A full drive or a folder that can't be written to is named for what it is.
+- Windows: with a very long folder path, the launcher finds the files of a disc's folder and the track files beside a `.cue` or `.gdi`, on a network drive too.
+- Windows: when the connection breaks off during an update or another download, the launcher goes on from there. It took what had come for the whole file, refused it and began again from the start.
+- The folder of an update that was cut off (over 1 GB, beside the game's) goes at a later start, once the game's own files are whole. It stayed for good.
+- An update that is cut off (the power, Task Manager) always leaves a "Play ..." file to start. In one short moment there was none.
 - The launcher's Update button finishes (launcher 43): the new version was put in place, but the launcher then stayed at "Unpacking and installing..." for good. 0.3.0 and 0.3.1 still do that when they update to this version: end the launcher (on Windows with Task Manager; restarting the computer does it too), then start it again, and the new version is there.
 - RecompLauncher shows a copy of the European disc that matches Redump's record (a `.cue` with one `.bin` per track) as verified.
 - Sound on a device of a low rate, above all a Bluetooth headset whose microphone is in use, no longer has false notes and hiss in it: what such a device can't play came back mirrored, as loud as it was. On every other device the sound is exactly as before.
@@ -16,6 +22,10 @@
 - Android: when the game is opened from the recent apps after it was removed, or after an update that needs a new build, the app's own screen comes up and says what to do. An error in Android's own words came up instead.
 - Android: when the device doesn't give the app its shared storage, the app says that your game is on it. It asked for the game again, as if you had never added it.
 - Android: when an SD card or a USB drive is taken out during a copy, the app says in plain words what to do.
+- Android: a saves file that was cut off while it was copied is refused, also when the cut lies exactly between two files, and nothing is changed. It was taken for a whole one, and only the saves before the cut came back. A file with a damaged name in it gets the same message.
+- Android: when restoring saves fails half way (a full phone, a folder in a file's place), all the saves you had are put back. Some were the file's then, and some your own.
+- Windows: a file whose name holds half a character (Windows allows it, other programs rarely make one) no longer ends the program when it lies in a folder the game reads (its data folder, texture packs).
+- A `gamecontrollerdb.txt` saved in Windows' Notepad as "Unicode" is read. No layout was found in it, and one saved as "UTF-8 with BOM" lost its first.
 
 ## [0.3.1] - 2026-12-25
 
