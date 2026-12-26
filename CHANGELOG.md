@@ -33,6 +33,8 @@
 - RecompLauncher shows a copy of the European disc that matches Redump's record (a `.cue` with one `.bin` per track) as verified.
 - The download has the full licence texts of the Vulkan headers.
 - A `gamecontrollerdb.txt` saved in Windows' Notepad is read in full. One saved as "Unicode" gave no layouts, one saved as "UTF-8 with BOM" lost its first.
+- The screen may turn off, as in other programs, once the game has been paused and untouched for a minute: its menu is open or it waits behind another window. The game kept it lit, on a phone until the battery was empty. The game and its sound wait where they were.
+- Android: the phone's screen is asked for the rate of the game's pictures. A 90 Hz screen can then show each for the same time, and one at 120 Hz needn't refresh twice for each.
 
 ## [0.3.1] - 2026-12-25
 
