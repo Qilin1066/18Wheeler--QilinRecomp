@@ -42,6 +42,8 @@ Each release has a download for Windows, Linux (x86-64 and ARM64), macOS and And
 
 The download's `README.txt` has the details: what each system needs (Vulkan 1.3 above all), where the logs, saves and settings go, updates, and the first-start warnings Windows and macOS show for unsigned programs.
 
+Something doesn't work? [docs/troubleshooting.md](docs/troubleshooting.md) says what helps.
+
 ### Android
 
 Each release also has `18Wheeler--QilinRecomp-X.Y.Z-android.apk`, which builds the game on the phone or tablet from your own disc, with no PC. It needs Android 13 or newer, a 64-bit ARM processor and a Vulkan 1.3 driver (the app says so if the device has none). Play with a game controller; without a controller, touch the screen and the Dreamcast controller is drawn on it (its size and a left-handed layout are in the settings menu, which the cog at the top opens).
