@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
 - The settings menu and the hint at the start call a controller's buttons by the names on your controller: View and Menu, Create and Options, Cross or Circle, instead of an Xbox 360 controller's.
 - Android: the app speaks German, French, Spanish and Italian as well as English: your phone's language, or the one chosen for the app in Android's settings.
 - On a computer busy with other programs the game keeps its speed: each picture begins at its time, however late the system wakes the game. A scene that needed most of its time for a picture could drop to half its speed. Loading ends as soon as the disc is read, never a picture later.
