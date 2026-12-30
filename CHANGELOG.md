@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- At internal resolutions above 1x, pictures put together from texture tiles no longer show lines where the tiles meet.
 - Load PNG images with short repeating patterns faster.
 - PNG textures and captures work in long Windows paths.
 - An interrupted save restoration can finish after its staged file has been moved.
