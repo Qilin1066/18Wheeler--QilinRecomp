@@ -76,6 +76,7 @@ struct JumpTable {
     std::vector<uint32_t> targets;  // in index order
     uint32_t entry = 2;             // data bytes per entry, zero for an executable branch table
     uint32_t compare = 0;           // where its length was read from the table itself: the compare that bounds the index
+    bool whole = true;              // and nothing but padding is left between the labels read and the code after them
     uint32_t end() const { return table + entry * static_cast<uint32_t>(targets.size()); }
 };
 
@@ -110,7 +111,7 @@ struct Function {
     std::vector<uint32_t> icalls;   // jsr/bsrf through a register that isn't constant: indirect calls
     std::vector<uint32_t> itails;   // jmp/braf likewise: indirect tail calls, or a jump table not recognised
     std::vector<JumpTable> jtabs;
-    std::map<uint32_t, uint32_t> odd_tables;  // braf -> entries its compare allows, where the table found has another number
+    std::map<uint32_t, uint32_t> odd_tables;  // braf -> entries its compare allows, where the table found has another number (0: not known, and there may be more)
     std::map<uint32_t, uint32_t> jumps;  // constant jmp/braf followed inside the function: pc -> target (cached)
     std::vector<uint32_t> bad;      // reached a word that isn't an instruction, or left the image
     std::vector<uint32_t> bad_slots;      // delayed branches whose slot is missing or illegal there
@@ -181,6 +182,7 @@ public:
     const BootFile& boot() const { return boot_; }
     uint8_t entry_mode() const { return entry_mode_; }  // the floating-point mode every function is entered with
     const std::map<uint32_t, Function>& functions() const { return funcs_; }
+    uint32_t setjmp() const { return setjmp_; }
     const std::vector<Suspect>& suspects() const { return suspects_; }
     const std::vector<uint32_t>& rejected() const { return rejected_; }  // weak candidates that weren't clean
     Coverage coverage() const;
@@ -269,6 +271,7 @@ private:
 
     const BootFile& boot_;
     const KnownBuild* build_;
+    uint32_t setjmp_;  // the known build's, or the one find_setjmp finds (0: none)
     uint8_t entry_mode_ = 0;             // FPSCR.PR, SZ, FR every function is entered with
     // Each function's exit mode, as explore found it last (start -> bits, known bits): callers go on
     // in it after a direct call. Settled by run(), to a fixed point.

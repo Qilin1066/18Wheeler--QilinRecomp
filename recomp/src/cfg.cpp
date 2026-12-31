@@ -122,7 +122,9 @@ std::string percent(uint64_t part, uint64_t whole, int decimals) {
     return std::format("{}.{:0{}}%", scaled / scale, scaled % scale, decimals);
 }
 
-Cfg::Cfg(const BootFile& boot) : boot_(boot), build_(known_build(boot.sha256)) {
+Cfg::Cfg(const BootFile& boot)
+    : boot_(boot), build_(known_build(boot.sha256)),
+      setjmp_(build_ ? build_->setjmp : find_setjmp(boot.file_image(), kBootFileAddress)) {
     const std::span<const uint8_t> image = boot.image();
     decoded_.reserve(image.size() / 2);
     for (size_t i = 0; i + 2 <= image.size(); i += 2) decoded_.push_back(sh4::decode(read_le16(image.data() + i)));
@@ -301,10 +303,15 @@ bool Cfg::resolve_unbounded_table(uint32_t at, JumpTable& out) const {
     // A compare of the index (or of what it was copied from) and the branch it decides.
     unsigned selector = index;
     bool guarded = false, compared = false;
+    uint32_t first = boot_.end();  // the lowest label: the table ends before it
     for (uint32_t back = 2; back <= 24 && !compared && mova_at - back >= boot_.base(); back += 2) {
         const Insn in = insn(mova_at - back);
         if (!in.valid()) return false;
-        if (in.op == Op::bt || in.op == Op::bf || in.op == Op::bt_s || in.op == Op::bf_s) guarded = true;
+        const bool conditional = in.op == Op::bt || in.op == Op::bf || in.op == Op::bt_s || in.op == Op::bf_s;
+        // Where these branches go is code too: the default's, which no entry need name.
+        if (conditional || in.op == Op::bra)
+            if (const uint32_t label = in.branch_target(mova_at - back); label > table) first = std::min(first, label);
+        if (conditional) guarded = true;
         else if (in.op == Op::mov && in.n() == selector) selector = in.m();
         else if (!scaled && scales(in)) scaled = true;
         else if (in.op == Op::cmp_hi || in.op == Op::cmp_hs) compared = in.n() == selector, out.compare = mova_at - back;
@@ -312,8 +319,8 @@ bool Cfg::resolve_unbounded_table(uint32_t at, JumpTable& out) const {
     }
     if (!guarded || !compared || !scaled) return false;
     out = {at, table, {}, width, out.compare};
-    uint32_t first = boot_.end();  // the lowest label: the table ends before it
-    for (uint32_t a = table; a + width <= first && boot_.mapped(a, width); a += width) {
+    uint32_t a = table;
+    for (; a + width <= first && boot_.mapped(a, width); a += width) {
         const uint32_t raw = width == 1 ? boot_.u8(a) : boot_.u16(a);
         const int displacement = unsigned_offset ? static_cast<int>(raw) :
             width == 1 ? static_cast<int8_t>(raw) : static_cast<int16_t>(raw);
@@ -322,6 +329,10 @@ bool Cfg::resolve_unbounded_table(uint32_t at, JumpTable& out) const {
         first = std::min(first, target);
         out.targets.push_back(target);
     }
+    // All of it was read if only padding (zeros or a nop) is left before the first label.
+    out.whole = first - a < 4;
+    for (; out.whole && a < first; ++a)
+        if (const uint8_t left = boot_.u8(a); left != 0 && !(left == 9 && (a & 1) == 0)) out.whole = false;
     return out.targets.size() >= 2;
 }
 
@@ -744,12 +755,16 @@ Function Cfg::explore(uint32_t start, uint32_t bound) const {
     }
     std::ranges::sort(f.jtabs, {}, &JumpTable::at);
     // A label placed before its table would have cut the table short (resolve_unbounded_table): where
-    // the bound is known at the compare, it says how many there are.
+    // the bound is known at the compare, it says how many there are. Where it isn't, what follows the
+    // table's last label does.
     for (const JumpTable& t : f.jtabs) {
-        const auto state = t.compare ? in.find(t.compare) : in.end();
-        if (state == in.end()) continue;
+        if (!t.compare) continue;
+        const auto state = in.find(t.compare);
         const Insn compare = insn(t.compare);
-        if (!state->second.has(compare.m())) continue;
+        if (state == in.end() || !state->second.has(compare.m())) {
+            if (!t.whole) f.odd_tables[t.at] = 0;
+            continue;
+        }
         const uint32_t allowed = state->second.value[compare.m()] + (compare.op == Op::cmp_hi ? 1u : 0u);
         if (allowed != t.targets.size()) f.odd_tables[t.at] = allowed;
     }
@@ -923,12 +938,12 @@ bool Cfg::splittable(uint32_t t) const {
     // (A function entered in the interrupted code's or its caller's mode, the exception entry
     // above all, is kept whole: its parts would be analysed as entered in the program's mode.)
     if (!o.clean() || o.insns.empty() || o.arbitrary_fp_entry) return false;
+    // (A function calling setjmp is lifted resumable at the call: kept whole.)
+    if (setjmp_ && (o.start == setjmp_ || std::ranges::any_of(o.calls, [&](const auto& call) { return call.second == setjmp_; })))
+        return false;
     if (build_) {
         const auto names = [&](std::span<const uint32_t> list) { return std::ranges::find(list, o.start) != list.end(); };
-        if (o.start == build_->setjmp || names(build_->replaced) || names(build_->wrapped)) return false;
-        // (A function calling setjmp is lifted resumable at the call: kept whole.)
-        if (build_->setjmp && std::ranges::any_of(o.calls, [&](const auto& call) { return call.second == build_->setjmp; }))
-            return false;
+        if (names(build_->replaced) || names(build_->wrapped)) return false;
         for (const auto& range : build_->function_ranges)
             if (range.entry == o.start) return false;
     }
@@ -1322,7 +1337,8 @@ std::vector<std::string> Cfg::blind_switches() const {
                 out.push_back(std::format("{:08x}, in {:08x}: its labels weren't found", pc, start));
         for (const auto& [pc, allowed] : f.odd_tables) {
             const auto table = std::ranges::find(f.jtabs, pc, &JumpTable::at);
-            out.push_back(std::format("{:08x}, in {:08x}: {} labels found, and its compare allows {}", pc, start, table->targets.size(), allowed));
+            out.push_back(std::format("{:08x}, in {:08x}: {} labels found, and {}", pc, start, table->targets.size(),
+                                      allowed ? std::format("its compare allows {}", allowed) : "more may follow them"));
         }
     }
     return out;

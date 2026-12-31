@@ -4,6 +4,7 @@
 
 - The game no longer stops with "a jump or call to an address with no function" where a driver speaks at the end of a match, where a model is cut by the front of the view, or where one is drawn with a highlight.
 - Android: with another window over or beside the game (a floating panel, a chat bubble, a split screen), touching the game puts it in front again. It stood still for as long as that window had the focus.
+- Experimental builds (a disc from another region or version): the switch between the game's library tasks is now recognised by its shape. Without it, such a build stops the first time those tasks take turns.
 - Settings: a file cut short by a power cut is taken from the last good copy, as an empty one already was.
 - Windows: earlier saves are kept in a very long data folder too.
 - Android: **Restore saves** waits for a game that is still closing, so that its last save doesn't replace the restored ones.
