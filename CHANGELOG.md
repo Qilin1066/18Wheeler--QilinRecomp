@@ -36,7 +36,7 @@
 - Full screen moved to another monitor takes that monitor's refresh rate.
 - Sound: when the system changes to another playback device (a Bluetooth headset connecting), the game no longer stands still until that one is open.
 - Steam Deck: in game mode the full screen box in the menu is the desktop's setting only, F11 leaves the game over the whole screen, and the screen's refresh rate is left to game mode.
-- The first press of Enter, or of a controller's A, answers the menu's questions ("Disc?", "Quit?", "Sure?"), and one held since the game answers nothing. The first press did nothing, and without the arrows or the D-pad none did. A controller's B now answers "Quit?" and "Sure?" with no, as Esc does.
+- The first press of Enter, or of a controller's A, answers the menu's questions ("Disc?", "Quit?", "Sure?"), and one held since the game answers nothing. The first press did nothing, and without the arrows or the D-pad none did. The same goes for the launcher. A controller's B now answers "Quit?" and "Sure?" with no, as Esc does.
 - A knock of the Jump Pack that begins and ends between two pictures is felt.
 - The files that let the game start with its shaders ready are written when you open the menu or quit, no longer in the middle of play. Quitting closes the window at once.
 - Dumping textures and F9's capture no longer hold up the picture: their files are made in the background.
