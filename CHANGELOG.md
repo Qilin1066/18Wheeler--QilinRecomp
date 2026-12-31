@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+- This update builds the whole game once more, as at the first start; your saves and settings stay as they are.
+- The launcher says where the compiled files go as you choose your disc, and lets you pick another folder there.
+- Linux and Steam Deck: the downloads read Nintendo's Switch 2 controllers by USB cable (they need the system's libusb).
+- Setting the game up with `--setup` says at once that Vulkan 1.3 or room on the drive is missing. It built the game all the same. A folder with too long a path is named as the reason when a build fails.
+- Linux: started by a program that is an AppImage, the launcher no longer takes that program's libraries for a missing graphics driver.
+- Reports leave out your account name in Windows' short form (`ALICES~1`), where the home folder is reached by a link, and where the name has accents, too.
+- When the game froze and Windows closed it, the launcher says so.
+- "This download is incomplete" is said only when a file is gone. A file that an antivirus holds for a moment is waited for.
+- The launcher starts faster from FAT and exFAT drives (many USB sticks and cards): the game's files are no longer read whole each time.
+- A disc's `.cue` or `.gdi` on a USB drive that got another letter, or on a card that is found in another place, no longer has the game built again.
+- Files that Finder or Explorer leave in the download's folder no longer have the game built again.
+- Linux: the game is compiled for one C library version (2.35) instead of your system's own. It keeps starting after Bazzite, Silverblue or SteamOS go back to an earlier image, and inside a Flatpak's or Steam's container.
 - The game no longer stops with "a jump or call to an address with no function" where a driver speaks at the end of a match, where a model is cut by the front of the view, or where one is drawn with a highlight.
 - Android: with another window over or beside the game (a floating panel, a chat bubble, a split screen), touching the game puts it in front again, and the pause says why it is there. It stood still for as long as that window had the focus.
 - Android: the pause for another window no longer begins before the first picture.
