@@ -140,15 +140,6 @@ struct Disc {
     std::optional<qilin::GdFile> program_file;  // the program on the image; none from a folder
 };
 
-// Whether the drive still reads the disc the game was started from: another one can be in its place once the player has
-// connected it again. (A folder isn't looked at again.)
-bool same_disc(const Disc& d) {
-    const qilin::GdRom* const image = d.drive->image();
-    if (!image || !d.program_file) return true;
-    const auto bytes = image->read_file(*d.program_file);
-    return bytes && qilin::sha256_hex(*bytes) == rt::g_lifted_sha256;
-}
-
 // The game and IP.BIN from the player's disc image (.cue, .gdi or .chd), or, for
 // development, from a folder of the extracted disc (served as a disc too).
 Disc read_disc(const std::filesystem::path& path) {
@@ -331,7 +322,9 @@ int run(int argc, char** argv) {
                                 return dreamcast::video::read_disc(read, [](const std::function<void()>& on_window) { on_window(); });
                             },
                             [](const std::function<bool()>& read) {
-                                return dreamcast::video::help_disc([&] { return read() && same_disc(disc); });
+                                return dreamcast::video::help_disc([&] {
+                                    return read() && (!disc.program_file || shinobi::same_disc(*disc.drive, *disc.program_file, rt::g_lifted_sha256));
+                                });
                             }});
     shinobi::install_bios(*disc.drive);
     if (places) wheeler::install_console_settings(*places);
