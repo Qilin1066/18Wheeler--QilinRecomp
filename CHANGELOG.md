@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- The game no longer stops with "a jump or call to an address with no function" where a driver speaks at the end of a match, where a model is cut by the front of the view, or where one is drawn with a highlight.
 - Android: with another window over or beside the game (a floating panel, a chat bubble, a split screen), touching the game puts it in front again. It stood still for as long as that window had the focus.
 - Settings: a file cut short by a power cut is taken from the last good copy, as an empty one already was.
 - Windows: earlier saves are kept in a very long data folder too.

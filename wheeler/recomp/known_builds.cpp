@@ -14,10 +14,11 @@ namespace qilin {
 namespace {
 
 // The bootstrap handoff, post-logo callback, and
-// the rendering callbacks loaded through the tables near 0x8C134330 and 0x8C14DE20.
+// the rendering callbacks loaded through the tables near 0x8C134330 and 0x8C14DE20. The last two are
+// the renderers 0x8C1359E0 chooses between (modes 1 and 2), which call only each other's helpers.
 constexpr uint32_t kRetailEntries[] = {
     0x8C020000u, 0x8C06F000u, 0x8C1361A0u, 0x8C1361A2u, 0x8C137290u, 0x8C137292u,
-    0x8C14DF68u, 0x8C14E210u,
+    0x8C14DF68u, 0x8C14E210u, 0x8C1398EAu, 0x8C13A48Au,
 };
 // The clipping loop calls these vertex helpers while toggling transfer size.
 constexpr uint32_t kRetailDynamicFp[] = {
@@ -31,10 +32,17 @@ constexpr CodeTableRange kRetailCallbacks[] = {
     {0x8C141CD8u, 6}, {0x8C1420BCu, 6}, {0x8C1424B4u, 6}, {0x8C1427F4u, 6},
     {0x8C1EB410u, 6}, {0x8C1F2454u, 8, 8}, {0x8C1F4B60u, 170}, {0x8C1F4F54u, 56}, {0x8C1F7924u, 5},
 };
-// Hand-written branch tables whose index is scaled in a preceding delay slot.
+// Hand-written branch tables whose index is scaled in a preceding delay slot; the two at
+// 0x8C13C08E and 0x8C13D3FE cut a triangle at the near plane (one entry for each set of corners
+// behind it), as those at 0x8C13A2CE and 0x8C13AEDE do for the last two of kRetailEntries; the one at
+// 0x8C141304 raises a highlight to a material's exponent (0 to 10).
 constexpr CodeTableRange kRetailBranches[] = {
     {0x8C136DAEu, 8}, {0x8C137EEEu, 8}, {0x8C138CB4u, 8}, {0x8C13972Eu, 8},
+    {0x8C13C08Eu, 8}, {0x8C13D3FEu, 8}, {0x8C141304u, 11},
+    {0x8C13A2CEu, 8}, {0x8C13AEDEu, 8},
 };
+// 0x8C14E908 goes on to one of three routines, by an offset its caller's code left in r1.
+constexpr BranchToFunctions kRetailToFunctions[] = {{0x8C14E910u, {0x8C14E920u, 0x8C14E9E0u, 0x8C14EAA0u}}};
 // These routines stack their own epilogue addresses in PR's slot before their command loops.
 constexpr JumpReturn kRetailJumpReturns[] = {
     {0x8C13F0C0u, 0x8C13F0FCu},
@@ -67,7 +75,7 @@ constexpr std::array<KnownBuild, 1> kKnownBuilds{{
      .variable_fp_bank = true,
      .interrupt_entry = 0x8C0040D4u, .dynamic_fp_entries = kRetailDynamicFp,
      .function_ranges = kRetailRanges, .callback_tables = kRetailCallbacks,
-     .branch_tables = kRetailBranches, .jump_returns = kRetailJumpReturns,
+     .branch_tables = kRetailBranches, .branches_to_functions = kRetailToFunctions, .jump_returns = kRetailJumpReturns,
      .sound_driver_offset = 0x1AD9C4u, .sound_driver_size = 0xF7C8u, .sound_dispatch_tables = kRetailSoundDispatch,
      .startup_copy = {.source = 0x8C010100u, .destination = 0x8C004000u, .end = 0x8C006060u},
      .sound_driver_sha256 = "b775b13ab0df29a93cf98f8aff3beb1b7637c1952018dab706e2b3ad4d5f9887"},
