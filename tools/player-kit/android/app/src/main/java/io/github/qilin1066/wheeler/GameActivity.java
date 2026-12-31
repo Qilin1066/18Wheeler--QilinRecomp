@@ -5,6 +5,9 @@ import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.os.PowerManager;
 import android.view.Display;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import org.libsdl.app.SDLActivity;
@@ -63,6 +66,39 @@ public final class GameActivity extends SDLActivity {
         PowerManager power = getSystemService(PowerManager.class);
         GameManager games = getSystemService(GameManager.class);
         return power != null && power.isPowerSaveMode() || games != null && games.getGameMode() == GameManager.GAME_MODE_BATTERY;
+    }
+
+    private final Focus focus = new Focus();
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        focus.system(hasFocus);
+    }
+
+    // Played while another window has the focus (Focus): the game is told as if the system gave it back.
+    private void playedHere() {
+        if (!stale && mSurface != null && mIsResumedCalled && focus.input()) nativeFocusChanged(true);
+    }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) playedHere();
+        return super.dispatchTouchEvent(event);
+    }
+
+    // A controller's left stick or cross pad pushed well over. (A resting stick's drift isn't play.)
+    @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_MOVE && event.isFromSource(InputDevice.SOURCE_JOYSTICK)
+            && (pushed(event, MotionEvent.AXIS_X) || pushed(event, MotionEvent.AXIS_Y)
+                || pushed(event, MotionEvent.AXIS_HAT_X) || pushed(event, MotionEvent.AXIS_HAT_Y))) playedHere();
+        return super.dispatchGenericMotionEvent(event);
+    }
+
+    private static boolean pushed(MotionEvent event, int axis) { return Math.abs(event.getAxisValue(axis)) > 0.5f; }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) playedHere();
+        return super.dispatchKeyEvent(event);
     }
 
     // SDL reads the screen's rate only when the surface changes, and the game times its frames by it.

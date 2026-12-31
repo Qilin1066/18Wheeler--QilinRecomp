@@ -25,6 +25,8 @@ public class SDLActivity extends android.app.Activity {
     protected boolean onUnhandledMessage(int command, Object value) { return false; }
     public static native void nativeSetScreenResolution(int width, int height, int deviceWidth, int deviceHeight, float density, float rate);
     public static native void onNativeResize();
+    public static boolean mIsResumedCalled;
+    public static native void nativeFocusChanged(boolean hasFocus);
     public static native void nativeSetenv(String name, String value);
     public static native void nativeSendQuit();
 }
@@ -47,6 +49,7 @@ classes="$scratch/out:$jar"
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) classes="$(cygpath -m "$scratch/out");$(cygpath -m "$jar")" ;; esac  # Git Bash: a Windows java
 "${bin}java" -cp "$classes" io.github.qilin1066.wheeler.LauncherTextTest
 "${bin}java" -cp "$classes" io.github.qilin1066.wheeler.LostSourceTest
+"${bin}java" -cp "$classes" io.github.qilin1066.wheeler.FocusTest
 "${bin}java" -cp "$classes" io.github.qilin1066.wheeler.CompileRoomTest
 "${bin}java" -cp "$classes" io.github.qilin1066.wheeler.SaveArchiveTest
 mkdir -p "$scratch/objects"
