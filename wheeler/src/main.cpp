@@ -9,6 +9,7 @@
 #include <expected>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -136,7 +137,17 @@ struct Disc {
     std::unique_ptr<shinobi::Drive> drive;
     std::vector<uint8_t> program, ip_bin;
     std::string program_name = "1ST_READ.BIN";
+    std::optional<qilin::GdFile> program_file;  // the program on the image; none from a folder
 };
+
+// Whether the drive still reads the disc the game was started from: another one can be in its place once the player has
+// connected it again. (A folder isn't looked at again.)
+bool same_disc(const Disc& d) {
+    const qilin::GdRom* const image = d.drive->image();
+    if (!image || !d.program_file) return true;
+    const auto bytes = image->read_file(*d.program_file);
+    return bytes && qilin::sha256_hex(*bytes) == rt::g_lifted_sha256;
+}
 
 // The game and IP.BIN from the player's disc image (.cue, .gdi or .chd), or, for
 // development, from a folder of the extracted disc (served as a disc too).
@@ -181,6 +192,7 @@ Disc read_disc(const std::filesystem::path& path) {
     const auto* program = qilin::game_program(*files, "1ST_READ.BIN", bootstrap ? std::string_view(bootstrap->boot_file) : std::string_view{});
     if (!program || program->size == 0) rt::fatal("%s: no game program on this disc", shown.c_str());
     d.program_name = program->path;
+    d.program_file = *program;
     if (program->size > kRamEnd - kProgram) rt::fatal("%s: %s is larger than RAM", shown.c_str(), program->path.c_str());
     auto bytes = d.image->read_file(*program);
     if (!bytes) rt::fatal("%s: %s: %s", shown.c_str(), program->path.c_str(), bytes.error().c_str());
@@ -313,6 +325,14 @@ int run(int argc, char** argv) {
         const wheeler::ConsoleRegion region = wheeler::console_for_areas(ip ? std::string_view(ip->area_symbols) : std::string_view());
         shinobi::set_bios_region(region.area, region.broadcast);
     }
+    // A disc read that hangs or fails doesn't end the game: it stands still, tries again and asks. (These reads are the
+    // window's thread's own: nothing else runs the guest.)
+    shinobi::set_disc_help({[](const std::function<bool()>& read) {
+                                return dreamcast::video::read_disc(read, [](const std::function<void()>& on_window) { on_window(); });
+                            },
+                            [](const std::function<bool()>& read) {
+                                return dreamcast::video::help_disc([&] { return read() && same_disc(disc); });
+                            }});
     shinobi::install_bios(*disc.drive);
     if (places) wheeler::install_console_settings(*places);
     if (places) wheeler::install_points(*places);

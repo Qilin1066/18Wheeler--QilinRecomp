@@ -287,6 +287,7 @@ if(QILIN_HOST)
 else()
     target_include_directories(shinobi_hw PRIVATE dreamcast/src)
     target_include_directories(shinobi_hw PUBLIC host/include)  # settings' value types, without the host implementation
+    target_sources(shinobi_hw PRIVATE shinobi/tests/no_saves.cpp)  # flash memory and the saves, which are the host layer's
 endif()
 
 # ---- The game's program without the lifted code (wheeler_game) ----

@@ -3,12 +3,22 @@
 ## [Unreleased]
 
 - The game no longer stops with "a jump or call to an address with no function" where a driver speaks at the end of a match, where a model is cut by the front of the view, or where one is drawn with a highlight.
-- Android: with another window over or beside the game (a floating panel, a chat bubble, a split screen), touching the game puts it in front again. It stood still for as long as that window had the focus.
+- Android: with another window over or beside the game (a floating panel, a chat bubble, a split screen), touching the game puts it in front again, and the pause says why it is there. It stood still for as long as that window had the focus.
+- Android: the pause for another window no longer begins before the first picture.
+- Android: the system's bars no longer lie over the game.
+- Android: back from another app, however short the time away, the window's surface is made anew, where some makers' drivers refused the old one until the game ended.
+- The game's last picture stays on the screen while it is paused for another window, and while its own window is being resized. It was black.
+- A pause for another window no longer wipes another message away, such as the one that a save couldn't be written.
+- Phones and tablets: textures no longer in use are given back as the app leaves the front, or when the system is short of memory.
+- A disc image that can't be read for a moment (a USB or network drive asleep, unplugged or out of reach) no longer ends the game: it is read again, and if that doesn't help the game pauses and asks you to connect the drive, with "Try again" and "Quit". While a read goes unanswered the game stands still and says so, and its window can still be moved and closed.
+- When the graphics driver stops, the log holds the driver's own reason, where it gives one.
+- Texture packs: a texture keeps one name every time. Bytes the picture doesn't use (padding, unused colours, the colours' place in memory) no longer change it, in any texture format. Packs made before still work.
+- A mistake in a picture's drawing list, or a texture that gives two different sides where the console takes one, no longer ends the game.
 - Experimental builds (a disc from another region or version): the switch between the game's library tasks is now recognised by its shape. Without it, such a build stops the first time those tasks take turns.
 - Settings: a file cut short by a power cut is taken from the last good copy, as an empty one already was.
 - Windows: earlier saves are kept in a very long data folder too.
 - Android: **Restore saves** waits for a game that is still closing, so that its last save doesn't replace the restored ones.
-- At internal resolutions above 1x, pictures put together from texture tiles no longer show lines where the tiles meet.
+- At internal resolutions above 1x, pictures put together from texture tiles no longer show lines where the tiles meet, nor in windows narrower than 4:3.
 - The graphics memory SMAA and FSR used is given back soon after they are turned off, and a screenshot the graphics card has no memory for is left out instead of ending the game.
 - A key or stick held as the menu closes no longer blocks the controls for longer than a moment.
 - Full screen moved to another monitor takes that monitor's refresh rate.
