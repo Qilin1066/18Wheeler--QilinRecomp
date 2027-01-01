@@ -52,6 +52,7 @@
 - Phones and tablets: "Ease off..." on the Display page (off until you turn it on) leaves out anti-aliasing and upscaling while the device is hot or told to save its battery.
 - Android: uninstalling the app offers to keep its data.
 - New: [help when something doesn't work](docs/troubleshooting.md).
+- Launcher 48: moving the files folder, or unpacked discs, to another place no longer loses the rest of a file the drive couldn't read to its end. Such a file stays where it is, and the launcher names it.
 
 ## [0.4.0] - 2026-12-27
 
